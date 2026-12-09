@@ -231,7 +231,7 @@ fn scout_takes_no_code_point_that_joins() {
     for c in (0..0x110000).filter_map(char::from_u32) {
         let cp = c as usize;
         let class = k.t.rows[k.t.block_row[cp >> 6] as usize][cp & 63] as usize;
-        let calm = always[class] || marks[class];
+        let calm = always[class] || marks[class] || k.t.names[class] == "Extend 0 Linker";
         let p = plain(c);
         assert!(calm || !p, "U+{cp:04X} joins and the scout took it");
         taken += (calm && p) as usize;
@@ -246,11 +246,22 @@ fn scout_takes_no_code_point_that_joins() {
 #[test]
 fn stretch_after_a_mark_keeps_the_scan() {
     let Some(k) = kernel() else { return };
-    for seq in ["\u{1F469}\u{FE0F}\u{200D}\u{1F467}", "\u{915}\u{93C}\u{94D}\u{915}", "\u{1F469}\u{301}\u{301}\u{200D}\u{1F467}"] {
+    for seq in ["\u{1F469}\u{FE0F}\u{200D}\u{1F467}", "\u{915}\u{93C}\u{94D}\u{915}", "\u{915}\u{94D}\u{93C}\u{93C}\u{915}\u{94D}\u{1000}", "\u{915}\u{94D}\u{301}\u{915}", "\u{915}\u{94D}\u{200C}\u{915}", "\u{915}\u{94D}\u{93E}\u{915}", "\u{1F469}\u{301}\u{301}\u{200D}\u{1F467}"] {
         for pad in 0..130 {
             let text = format!("{}{seq}{}", "x".repeat(300 + pad), "y".repeat(300));
             assert_eq!(leveled_starts(&k, &text), three_passes(&k, &text), "{seq:?} pad {pad}");
         }
+    }
+    // Chunks of marks alone before the stretch: the scan is in the middle of them all.
+    let marks = format!("\u{1F469}{}\u{200D}\u{1F467}", "\u{93C}".repeat(400));
+    for pad in 0..130 {
+        let text = format!("{}{marks}{}", "x".repeat(300 + pad), "y".repeat(300));
+        assert_eq!(leveled_starts(&k, &text), three_passes(&k, &text), "marks, pad {pad}");
+    }
+    // A conjunct open over the end of a word of chunks, into a chunk of two scripts.
+    for pad in 0..12 {
+        let text = format!("{}\u{915}\u{94D}\u{915}{}{}", "x".repeat(4084 + pad), "я".repeat(40), "y".repeat(300));
+        assert_eq!(leveled_starts(&k, &text), three_passes(&k, &text), "word, pad {pad}");
     }
 }
 

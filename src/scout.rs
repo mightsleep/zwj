@@ -28,10 +28,48 @@ use core::arch::x86_64::*;
 /// `in_lead`, `in_second`, `in_last`: by the low six bits of each byte of a
 /// three-byte code point, which of the eight mixed blocks it can be in; in
 /// the last, where it is plain there, and in `in_last_marks` a mark. `han`:
-/// planes 2 and 3 are plain, all of them. `marks`: per class id.
+/// planes 2 and 3 are plain, all of them. `marks`: per class id, the marks
+/// and the linkers that are marks. `e0_props`: a byte a code point of
+/// U+0800..0FFF, the bits `PLAIN` to `CHAIN`: all the rules can ask of it
+/// in a text with no ZWJ, regional indicator, Prepend or Jamo.
 pub struct Plain {
-    pub lead: u64, pub two: [u8; 256], pub two_marks: [u8; 256], pub two_ctl: [u8; 256], pub e0: [u8; 256], pub e0_marks: [u8; 256], pub bmp: [u8; 128], pub sup: [u8; 128],
+    pub lead: u64, pub two: [u8; 256], pub two_marks: [u8; 256], pub two_ctl: [u8; 256], pub e0: [u8; 256], pub e0_marks: [u8; 256], pub e0_props: [u8; 2048], pub bmp: [u8; 128], pub sup: [u8; 128],
     pub in_lead: [u8; 64], pub in_second: [u8; 64], pub in_last: [u8; 64], pub in_last_marks: [u8; 64], pub han: bool, pub marks: Vec<bool>,
+}
+
+/// Bits of `Plain::e0_props`: plain; a mark; a linker that is a mark; a
+/// consonant; and what a conjunct runs through to its consonant, the
+/// linkers and the marks that do not end it.
+pub const PLAIN: u8 = 1;
+pub const MARK: u8 = 2;
+pub const LINK: u8 = 4;
+pub const CONS: u8 = 8;
+pub const CHAIN: u8 = 16;
+
+/// A slice without its length: indexing is not checked.
+struct Raw<T>(*mut T);
+impl<T> Raw<T> { fn as_ptr(&self) -> *const T { self.0 } }
+impl<T> std::ops::Index<usize> for Raw<T> { type Output = T; #[inline(always)] fn index(&self, i: usize) -> &T { unsafe { &*self.0.add(i) } } }
+impl<T> std::ops::IndexMut<usize> for Raw<T> { #[inline(always)] fn index_mut(&mut self, i: usize) -> &mut T { unsafe { &mut *self.0.add(i) } } }
+
+/// Whether a conjunct is open at the first code point from byte `p` of
+/// `buf` on: a linker before it, and nothing since but marks that keep it
+/// open. Told from the code points under E0 alone: a chunk the scout took
+/// has no linker of another lead.
+fn open_before(q: &Plain, buf: &[u8], p: usize) -> bool {
+    let cont = |i: usize| (buf[i] as i8) < -64;
+    let mut j = p;
+    while cont(j) { j += 1; }
+    loop {
+        if j <= 4 { return false; }
+        let mut k = j - 1;
+        while cont(k) { k -= 1; }
+        if buf[k] != 0xE0 { return false; }
+        let props = q.e0_props[(buf[k + 1] as usize & 0x1F) << 6 | (buf[k + 2] as usize & 0x3F)];
+        if props & LINK != 0 { return true; }
+        if props & CHAIN == 0 { return false; }
+        j = k;
+    }
 }
 
 /// The mixed three-byte blocks outside E0 that are looked up by the three
@@ -71,7 +109,7 @@ pub fn plain(t: &Tables) -> Plain {
     let (plains, marked, ctls) = (bits(&|cp| always[cls(cp)] && !(cp >= 0x800 && ctl[cls(cp)])), bits(&|cp| marks[cls(cp)]), bits(&|cp| ctl[cls(cp)]));
     let pure = |b: usize| plains[b] == !0;
     let mut p = Plain {
-        lead: 0, two: [0; 256], two_marks: [0; 256], two_ctl: [0; 256], e0: [0; 256], e0_marks: [0; 256], bmp: [0; 128], sup: [0; 128],
+        lead: 0, two: [0; 256], two_marks: [0; 256], two_ctl: [0; 256], e0: [0; 256], e0_marks: [0; 256], e0_props: [0; 2048], bmp: [0; 128], sup: [0; 128],
         in_lead: [0; 64], in_second: [0; 64], in_last: [0; 64], in_last_marks: [0; 64], han: false, marks: Vec::new(),
     };
     for b in 0..32 {
@@ -80,6 +118,11 @@ pub fn plain(t: &Tables) -> Plain {
         p.two_ctl[8 * b..8 * b + 8].copy_from_slice(&ctls[b].to_le_bytes());
         p.e0[8 * b..8 * b + 8].copy_from_slice(&plains[32 + b].to_le_bytes());
         p.e0_marks[8 * b..8 * b + 8].copy_from_slice(&marked[32 + b].to_le_bytes());
+        for i in 0..64 {
+            let n = &t.names[cls(0x800 + 64 * b + i)];
+            p.e0_props[64 * b + i] = (plains[32 + b] >> i & 1) as u8 * PLAIN | (marked[32 + b] >> i & 1) as u8 * MARK | (n == "Extend 0 Linker") as u8 * LINK
+                | n.ends_with(" Consonant") as u8 * CONS | (n.starts_with("Extend ") && matches!(n.split(' ').nth(2), Some("Extend" | "Linker"))) as u8 * CHAIN;
+        }
     }
     for b in 0..1024 {
         p.bmp[b >> 3] |= (pure(b) as u8) << (b & 7);
@@ -100,7 +143,7 @@ pub fn plain(t: &Tables) -> Plain {
             p.in_last_marks[i] |= ((marked[b] >> i & 1) as u8) << g;
         }
     }
-    p.marks = marks;
+    p.marks = (0..marks.len()).map(|k| marks[k] || t.names[k] == "Extend 0 Linker").collect();
     p
 }
 
@@ -116,6 +159,11 @@ pub fn plain(t: &Tables) -> Plain {
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
 pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, bounds: &mut [u64], plain: &mut [u64]) {
     unsafe {
+        // The slices as pointers: a length kept for a check that never fails is a register
+        // the loops below do not have, and the allocator takes it from the path of ASCII.
+        debug_assert!(bounds.len() >= to && plain.len() >= to.div_ceil(64) && buf.len() >= 64 * to + 6);
+        let text = buf;
+        let (buf, mut bounds, mut plain) = (Raw(buf.as_ptr() as *mut u8), Raw(bounds.as_mut_ptr()), Raw(plain.as_mut_ptr()));
         let ld = |p: usize| _mm512_loadu_si512(buf.as_ptr().add(p) as *const _);
         let tab = |a: &[u8], i: usize| _mm512_loadu_si512(a.as_ptr().add(64 * i) as *const _);
         let offs = _mm512_set1_epi64(0x3830_2820_1810_0800);
@@ -125,109 +173,189 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
         let lead = _mm512_set1_epi64(q.lead as i64);
         let (in_lead, in_second, in_last) = (tab(&q.in_lead, 0), tab(&q.in_second, 0), tab(&q.in_last, 0));
         let mut cr_in = (buf[3 + 64 * from] == b'\r') as u64;
+        // The chunk a conjunct is open into, at its first code point: the one state a
+        // chunk hands the next, and only a chunk with a linker in it does.
+        let mut open_at = if from > 0 && open_before(q, text, 4 + 64 * from) { from } else { usize::MAX };
+        // The row of the script the last such chunk was in: `held` is its key.
+        let (mut held, mut row_lo, mut row_hi) = (0xFFu8, _mm512_setzero_si512(), _mm512_setzero_si512());
+        let e0c = _mm512_set1_epi8(0xE0u8 as i8);
         for w in from / 64..to.div_ceil(64) {
-            // The bits of a word of chunks are kept in a register: a bit or-ed into
-            // memory a chunk makes every chunk wait for the store of the one before.
+            let (base, end) = (64 * w, (64 * w + 64).min(to));
+            // Two loops over a word of chunks, and each has the registers to itself: a
+            // chunk whose every lead is E0 waits for the second. The bits of a word are
+            // kept in a register: a bit or-ed into memory a chunk makes every chunk wait
+            // for the store of the one before.
+            // Which chunks wait is kept in memory, where the word will be: the first loop
+            // has no register for it, and only a chunk that waits pays for the store.
             let mut acc = 0u64;
-            for c in 64 * w..(64 * w + 64).min(to) {
-                let p = 4 + 64 * c;
-                let v0 = ld(p);
-                let hi = _mm512_movepi8_mask(v0);
-                let crm = _mm512_cmpeq_epi8_mask(v0, cr);
-                // ASCII with no CR in it or before it: a boundary at every byte.
-                if (hi | crm | cr_in) == 0 { bounds[c] = !0; acc |= 1 << (c % 64); continue; }
+            plain[w] = 0;
+            let mut c = base;
+            'first: while c < end {
+                let mut v0 = ld(4 + 64 * c);
+                let (mut hi, mut crm) = (_mm512_movepi8_mask(v0), _mm512_cmpeq_epi8_mask(v0, cr));
+                // ASCII with no CR in it or before it: a boundary at every byte. A run of
+                // such chunks is a loop of its own, or it would carry what the other chunks
+                // keep alive; and the other chunks do not pass through it.
+                while (hi | crm | cr_in) == 0 {
+                    bounds[c] = !0;
+                    acc |= 1 << (c - base);
+                    c += 1;
+                    if c == end { break 'first; }
+                    v0 = ld(4 + 64 * c);
+                    (hi, crm) = (_mm512_movepi8_mask(v0), _mm512_cmpeq_epi8_mask(v0, cr));
+                }
+                'chunk: {
                 let k0 = _mm512_cmplt_epi8_mask(v0, _mm512_set1_epi8(-64));
                 let mut starts = !k0;
                 let after_cr = (crm << 1) | cr_in;
                 cr_in = crm >> 63;
                 if after_cr != 0 { starts &= !(after_cr & _mm512_cmpeq_epi8_mask(v0, lf)); }
                 bounds[c] = starts;
-                // The lead bytes of the chunk, less those that settle it themselves;
-                // what follows a lead is read past it.
+                // The lead bytes of the chunk, less those that settle it themselves.
                 let all = hi & !k0;
                 let leads = all & !_mm512_mask_bitshuffle_epi64_mask(all, lead, v0);
                 let mut ok = true;
                 if leads != 0 {
-                    let v1 = ld(p + 1);
-                    let three_up = _mm512_cmpge_epu8_mask(v0, _mm512_set1_epi8(0xE0u8 as i8));
+                    // Every lead E0: a chunk that may be of one script.
+                    if _mm512_mask_cmpneq_epi8_mask(all, v0, e0c) == 0 { plain[w] |= 1 << (c - base); break 'chunk; }
+                    // What follows a lead is read past it.
+                    let (p, v1) = (4 + 64 * c, ld(5 + 64 * c));
+                    let three_up = _mm512_cmpge_epu8_mask(v0, e0c);
                     let four = _mm512_cmpge_epu8_mask(v0, _mm512_set1_epi8(0xF0u8 as i8));
-                    let (l2, l3, l4) = (leads & !three_up, leads & three_up & !four, leads & four);
-                    let mut good = 0;
-                    // A table of 2048 code points: code point >> 3 is five bits of one byte and
-                    // three of the next.
-                    let exact = |hi: __m512i, lo: __m512i, a: &[u8], m: u64| {
-                        let idx = _mm512_or_si512(
-                            _mm512_and_si512(_mm512_slli_epi16(hi, 3), _mm512_set1_epi8(0xF8u8 as i8)),
-                            _mm512_and_si512(_mm512_srli_epi16(lo, 3), _mm512_set1_epi8(0x07)));
-                        bit(m, _mm512_mask_mov_epi8(_mm512_permutex2var_epi8(tab(a, 0), idx, tab(a, 1)), _mm512_movepi8_mask(idx), _mm512_permutex2var_epi8(tab(a, 2), idx, tab(a, 3))), lo)
-                    };
-                    if l2 != 0 { good |= exact(v0, v1, &q.two, l2); }
-                    // Three and four: a block is four bits of one byte and six of the next.
-                    let block = |hi: __m512i, lo: __m512i, a: &[u8], m: u64| {
-                        let idx = _mm512_or_si512(
-                            _mm512_and_si512(_mm512_slli_epi16(hi, 3), _mm512_set1_epi8(0x78)),
-                            _mm512_and_si512(_mm512_srli_epi16(lo, 3), _mm512_set1_epi8(0x07)));
-                        bit(m, _mm512_permutex2var_epi8(tab(a, 0), idx, tab(a, 1)), lo)
-                    };
-                    // E0 has no plain block: its code points go to the marks below.
-                    let l3 = l3 & !_mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0xE0u8 as i8));
-                    if l3 != 0 {
-                        good |= block(v0, v1, &q.bmp, l3);
-                        let left = l3 & !good;
-                        if left != 0 {
-                            // Mixed blocks: a bit a block in each lookup, and the three agree
-                            // on the block the code point is in, where it is plain there.
-                            let v2 = ld(p + 2);
-                            let any = _mm512_ternarylogic_epi32(_mm512_permutexvar_epi8(v0, in_lead), _mm512_permutexvar_epi8(v1, in_second), _mm512_permutexvar_epi8(v2, in_last), 0x80);
-                            good |= _mm512_mask_test_epi8_mask(left, any, any);
-                        }
-                    }
-                    if l4 != 0 {
-                        // Four under F0: plane 1 by its blocks, a second byte of 90..9F and the
-                        // next two bytes for the block; planes 2 and 3, from A0 up, whole.
-                        let f0 = l4 & _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0xF0u8 as i8));
-                        let ideographs = _mm512_cmpge_epu8_mask(v1, _mm512_set1_epi8(0xA0u8 as i8));
-                        good |= block(v1, ld(p + 2), &q.sup, f0 & !ideographs);
-                        if q.han { good |= f0 & ideographs; }
-                    }
-                    ok = good == leads;
-                    if !ok {
-                        // What is not plain may be a mark, or under E0, where the scripts with
-                        // marks in every word are and every code point has its bits.
-                        let (v2, left) = (ld(p + 2), leads & !good);
-                        let mut join = 0;
-                        if left & !three_up != 0 { join |= exact(v0, v1, &q.two_marks, left & !three_up); }
-                        let e0 = left & _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0xE0u8 as i8));
-                        if e0 != 0 {
-                            let plain = exact(v1, v2, &q.e0, e0);
-                            good |= plain;
-                            join |= exact(v1, v2, &q.e0_marks, e0 & !plain);
-                        }
-                        let mixed = left & l3 & !e0;
-                        if mixed != 0 {
-                            let both = _mm512_and_si512(_mm512_permutexvar_epi8(v0, in_lead), _mm512_permutexvar_epi8(v1, in_second));
-                            join |= _mm512_mask_test_epi8_mask(mixed, both, _mm512_permutexvar_epi8(v2, tab(&q.in_last_marks, 0)));
-                        }
-                        // Marks alone would hand on whatever scan the chunk was handed.
-                        ok = good | join == leads && starts & !join != 0;
-                        if ok {
-                            // A mark stays with what is before it, a control excepted: the plain
-                            // controls are of one byte and of two. The byte before the text is one.
-                            let ascii = |b: u8| b < 0x20 || b == 0x7F;
-                            let two = |i: usize| (0xC2..0xE0).contains(&buf[i]) && {
-                                let cp = (buf[i] as usize & 31) << 6 | (buf[i + 1] as usize & 63);
-                                q.two_ctl[cp >> 3] >> (cp & 7) & 1 == 1
-                            };
-                            let ctl = _mm512_cmplt_epu8_mask(v0, _mm512_set1_epi8(0x20)) | _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0x7F));
-                            let ctl2 = if all & !three_up != 0 { exact(v0, v1, &q.two_ctl, all & !three_up) } else { 0 };
-                            let after = ctl << 1 | ctl2 << 2 | (ascii(buf[p - 1]) || two(p - 2)) as u64 | (two(p - 1) as u64) << 1;
-                            bounds[c] = starts & !(join & !after);
-                        }
+                let e0 = _mm512_cmpeq_epi8_mask(v0, e0c);
+                let (l2, l3, l4) = (leads & !three_up, leads & three_up & !four, leads & four);
+                let mut good = 0;
+                // A table of 2048 code points: code point >> 3 is five bits of one byte and
+                // three of the next.
+                let exact = |hi: __m512i, lo: __m512i, a: &[u8], m: u64| {
+                    let idx = _mm512_or_si512(
+                        _mm512_and_si512(_mm512_slli_epi16(hi, 3), _mm512_set1_epi8(0xF8u8 as i8)),
+                        _mm512_and_si512(_mm512_srli_epi16(lo, 3), _mm512_set1_epi8(0x07)));
+                    bit(m, _mm512_mask_mov_epi8(_mm512_permutex2var_epi8(tab(a, 0), idx, tab(a, 1)), _mm512_movepi8_mask(idx), _mm512_permutex2var_epi8(tab(a, 2), idx, tab(a, 3))), lo)
+                };
+                if l2 != 0 { good |= exact(v0, v1, &q.two, l2); }
+                // Three and four: a block is four bits of one byte and six of the next.
+                let block = |hi: __m512i, lo: __m512i, a: &[u8], m: u64| {
+                    let idx = _mm512_or_si512(
+                        _mm512_and_si512(_mm512_slli_epi16(hi, 3), _mm512_set1_epi8(0x78)),
+                        _mm512_and_si512(_mm512_srli_epi16(lo, 3), _mm512_set1_epi8(0x07)));
+                    bit(m, _mm512_permutex2var_epi8(tab(a, 0), idx, tab(a, 1)), lo)
+                };
+                // E0 has no plain block: its code points go to the marks below.
+                let l3 = l3 & !e0;
+                if l3 != 0 {
+                    good |= block(v0, v1, &q.bmp, l3);
+                    let left = l3 & !good;
+                    if left != 0 {
+                        // Mixed blocks: a bit a block in each lookup, and the three agree
+                        // on the block the code point is in, where it is plain there.
+                        let v2 = ld(p + 2);
+                        let any = _mm512_ternarylogic_epi32(_mm512_permutexvar_epi8(v0, in_lead), _mm512_permutexvar_epi8(v1, in_second), _mm512_permutexvar_epi8(v2, in_last), 0x80);
+                        good |= _mm512_mask_test_epi8_mask(left, any, any);
                     }
                 }
-                acc |= (ok as u64) << (c % 64);
+                if l4 != 0 {
+                    // Four under F0: plane 1 by its blocks, a second byte of 90..9F and the
+                    // next two bytes for the block; planes 2 and 3, from A0 up, whole.
+                    let f0 = l4 & _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0xF0u8 as i8));
+                    let ideographs = _mm512_cmpge_epu8_mask(v1, _mm512_set1_epi8(0xA0u8 as i8));
+                    good |= block(v1, ld(p + 2), &q.sup, f0 & !ideographs);
+                    if q.han { good |= f0 & ideographs; }
+                }
+                ok = good == leads;
+                if !ok {
+                    // What is not plain may be a mark, or under E0, where the scripts with
+                    // marks in every word are and every code point has its bits.
+                    let (v2, left) = (ld(p + 2), leads & !good);
+                    let mut join = 0;
+                    if left & !three_up != 0 { join |= exact(v0, v1, &q.two_marks, left & !three_up); }
+                    let e0 = left & e0;
+                    if e0 != 0 {
+                        let plain = exact(v1, v2, &q.e0, e0);
+                        good |= plain;
+                        join |= exact(v1, v2, &q.e0_marks, e0 & !plain);
+                    }
+                    let mixed = left & l3 & !e0;
+                    if mixed != 0 {
+                        let both = _mm512_and_si512(_mm512_permutexvar_epi8(v0, in_lead), _mm512_permutexvar_epi8(v1, in_second));
+                        join |= _mm512_mask_test_epi8_mask(mixed, both, _mm512_permutexvar_epi8(v2, tab(&q.in_last_marks, 0)));
+                    }
+                    // Marks alone would hand on whatever scan the chunk was handed.
+                    ok = good | join == leads && starts & !join != 0;
+                    if ok {
+                        // A mark stays with what is before it, a control excepted: the plain
+                        // controls are of one byte and of two. The byte before the text is one.
+                        let ascii = |b: u8| b < 0x20 || b == 0x7F;
+                        let two = |i: usize| (0xC2..0xE0).contains(&buf[i]) && {
+                            let cp = (buf[i] as usize & 31) << 6 | (buf[i + 1] as usize & 63);
+                            q.two_ctl[cp >> 3] >> (cp & 7) & 1 == 1
+                        };
+                        let ctl = _mm512_cmplt_epu8_mask(v0, _mm512_set1_epi8(0x20)) | _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0x7F));
+                        let ctl2 = if all & !three_up != 0 { exact(v0, v1, &q.two_ctl, all & !three_up) } else { 0 };
+                        let after = ctl << 1 | ctl2 << 2 | (ascii(buf[p - 1]) || two(p - 2)) as u64 | (two(p - 1) as u64) << 1;
+                        bounds[c] = starts & !(join & !after);
+                    }
+                }
+                }
+                acc |= (ok as u64) << (c - base);
+                }
+                c += 1;
             }
-            plain[w] = acc;
+            // The second: chunks of one script under E0, and ASCII. Its 128 code points are
+            // a row, and a byte of the row holds every bit the rules ask of such a text.
+            // `opened` are the chunks a conjunct is open into. A chunk of more scripts, or
+            // of marks alone, is left to the three passes.
+            let (mut todo, mut done, mut opened) = (plain[w], 0u64, (open_at == base) as u64);
+            while todo != 0 {
+                let i = todo.trailing_zeros() as usize;
+                todo &= todo - 1;
+                let (c, p) = (base + i, 4 + 64 * (base + i));
+                let (v0, v1, v2) = (ld(p), ld(p + 1), ld(p + 2));
+                let k0 = _mm512_cmplt_epi8_mask(v0, _mm512_set1_epi8(-64));
+                let (all, starts) = (_mm512_movepi8_mask(v0) & !k0, bounds[c]);
+                let mid = buf[p + 1 + all.trailing_zeros() as usize] & 0x1E;
+                if _mm512_mask_cmpneq_epi8_mask(all, _mm512_and_si512(v1, _mm512_set1_epi8(0x1E)), _mm512_set1_epi8(mid as i8)) != 0 { continue; }
+                // The row is held, and fetched where the script changes: a load from an
+                // address that comes out of the text costs a chunk half its time.
+                if mid != held {
+                    held = mid;
+                    let row = q.e0_props.as_ptr().add(64 * mid as usize) as *const __m512i;
+                    (row_lo, row_hi) = (_mm512_loadu_si512(row), _mm512_loadu_si512(row.add(1)));
+                }
+                let idx = _mm512_ternarylogic_epi32(v2, _mm512_slli_epi16(v1, 6), _mm512_set1_epi8(0x40), 0xF8);
+                let props = _mm512_permutex2var_epi8(row_lo, idx, row_hi);
+                let has = |b: u8| _mm512_mask_test_epi8_mask(all, props, _mm512_set1_epi8(b as i8));
+                let link = has(LINK);
+                let join = has(MARK) | link;
+                // Marks alone would hand on whatever the chunk was handed.
+                if has(PLAIN) | join != all || starts & !join == 0 { continue; }
+                let mut gone = 0;
+                if link != 0 || open_at == c {
+                    // GB9c on bytes: from a linker to the lead after it, through the
+                    // bytes of the linkers and marks that keep a conjunct open, onto a
+                    // consonant. A lead after a run of continuation bytes is one carry.
+                    let chain = has(CHAIN);
+                    let (next, over) = (link << 1).overflowing_add(k0);
+                    let from_link = next & !k0 | if open_at == c { !k0 & (!k0).wrapping_neg() } else { 0 };
+                    let run = ((chain << 1).wrapping_add(k0) & !k0).wrapping_sub(chain);
+                    let (to, through) = from_link.overflowing_add(run);
+                    gone = to & !run & has(CONS);
+                    open_at = usize::MAX;
+                    if over || through || link >> 63 != 0 { open_at = c + 1; opened |= 2 << i; }
+                }
+                let ctl = _mm512_cmplt_epu8_mask(v0, _mm512_set1_epi8(0x20)) | _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0x7F));
+                // The byte before the text is a control; one of two bytes may end before the chunk or in it.
+                let ctl2 = |i: usize| (0xC2..0xE0).contains(&buf[i]) && {
+                    let cp = (buf[i] as usize & 31) << 6 | (buf[i + 1] as usize & 63);
+                    q.two_ctl[cp >> 3] >> (cp & 7) & 1 == 1
+                };
+                let before = buf[p - 1];
+                let after = ctl << 1 | (before < 0x20 || before == 0x7F || ctl2(p - 2)) as u64 | (ctl2(p - 1) as u64) << 1;
+                bounds[c] = starts & !(join & !after) & !gone;
+                done |= 1 << i;
+            }
+            // A conjunct open into a chunk that did not look for it.
+            plain[w] = (acc | done) & !(opened & !done);
         }
         // Past the end of the text the padding looks like code point starts.
         if to == len.div_ceil(64) && len % 64 != 0 { bounds[to - 1] &= (1u64 << (len % 64)) - 1; }
