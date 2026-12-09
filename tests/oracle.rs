@@ -283,6 +283,22 @@ fn stretch_after_a_linker_that_is_no_mark_keeps_the_scan() {
     }
 }
 
+/// A chunk of joiners alone hands a conjunct on as it was handed it: the
+/// scout takes none, or the chunk of one script after it would not know of
+/// the linker before. Marks of other kinds among the joiners change nothing.
+#[test]
+fn conjunct_through_a_chunk_of_joiners_stays_open() {
+    let Some(k) = kernel() else { return };
+    for marks in ["\u{200D}", "\u{200D}\u{FE0F}", "\u{200D}\u{301}", "\u{200D}\u{200D}\u{1F3FB}"] {
+        for n in [22, 23, 24, 30, 43, 44, 45, 66, 90] {
+            for pad in 0..130 {
+                let text = format!("{}\u{915}\u{94D}{}\u{915}{}", "x".repeat(300 + pad), marks.repeat(n), "y".repeat(300));
+                assert_eq!(leveled_starts(&k, &text), three_passes(&k, &text), "{marks:?} {n} times, pad {pad}");
+            }
+        }
+    }
+}
+
 /// The scout over words of chunks in one call is the scout called a word at a
 /// time: a conjunct open over the end of a word is handed on, into a chunk of
 /// its script and into one of two.

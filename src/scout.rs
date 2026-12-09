@@ -322,9 +322,12 @@ unsafe fn emoji(q: &Plain, text: &[u8], base: usize, to: usize, mut emo: u64, bo
             let (zw, ri, ext) = (kind(Kind::Joiner), kind(Kind::Flag), kind(Kind::Extend));
             let k0 = _mm512_cmplt_epi8_mask(v0, _mm512_set1_epi8(-64));
             let e0 = _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0xE0u8 as i8));
-            // GB9 and GB9a. A chunk of nothing but what a scan runs through is taken as any
-            // other: what it says does not hang on what it was handed.
+            // GB9 and GB9a. A chunk of nothing but what a scan runs through is left to the
+            // three passes, as in the first loop: what it says does not hang on what it was
+            // handed, but it hands that on, a conjunct with it, and the chunk after does
+            // not look behind a chunk that was taken.
             let (st, stuck) = (!k0, join | ext | zw);
+            if st & !stuck == 0 { continue; }
             let first = st.trailing_zeros() as usize;
             let mut gone = 0u64;
             // GB11, from a pictograph through the bytes of Extend onto a joiner and to the
