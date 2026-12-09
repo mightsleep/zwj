@@ -200,7 +200,7 @@ pub struct Fused<'a> {
     pt: __m512i, mul3: __m512i, offs: __m512i, spec: __m512i, ws: [__m512i; 7], shift_idx: __m512i,
     r0: __m512i, r1: __m512i, last_idx: __m512i,
     prev: __m512i, k: Carry2,
-    acc: u128, nbits: u32, prev_starts: u64, prev_off: Option<usize>,
+    acc: u128, nbits: u32, odd: bool, prev_starts: u64, prev_off: Option<usize>,
     bounds: &'a mut [u64], fast: u64, ascii_chunks: u64,
 }
 
@@ -215,7 +215,7 @@ impl<'a> Fused<'a> {
                 shift_idx: _mm512_loadu_si512(core::array::from_fn::<u8, 64, _>(|j| if j == 0 { 63 } else { 63 + j as u8 }).as_ptr() as *const _),
                 r0: _mm512_loadu_si512(t.rows[t.block_row[0] as usize].as_ptr() as *const _),
                 r1: _mm512_loadu_si512(t.rows[t.block_row[1] as usize].as_ptr() as *const _),
-                last_idx: _mm512_set1_epi8(63), prev: _mm512_set1_epi8(SOT as i8), k: Carry2::default(), acc: 0, nbits: 0, prev_starts: 0, prev_off: None, bounds, fast: 0, ascii_chunks: 0,
+                last_idx: _mm512_set1_epi8(63), prev: _mm512_set1_epi8(SOT as i8), k: Carry2::default(), acc: 0, nbits: 0, odd: false, prev_starts: 0, prev_off: None, bounds, fast: 0, ascii_chunks: 0,
             }
         }
     }
@@ -266,9 +266,12 @@ impl Sink for Fused<'_> {
                     *c = if kc == 64 { o1 | o2 } else { s2 >> kc & 1 == 1 };
                     s2 & valid
                 };
+                // The parity trick counts positions in the text, and this word
+                // does not start on a multiple of 64 code points.
+                let even = if self.odd { !EVEN } else { EVEN };
                 let ri_start = ri & !((ri << 1) | k.ri as u64);
-                let fill_even = ri & !add(ri, ri_start & EVEN, &mut k.c_ri);
-                let ri_odd = ri & !(fill_even ^ EVEN);
+                let fill_even = ri & !add(ri, ri_start & even, &mut k.c_ri);
+                let ri_odd = ri & !(fill_even ^ even);
                 let emo_adv = ((pict << 1) | k.pict as u64) & valid;
                 let emo_land = (add(emo_adv & ext, ext, &mut k.c_emo) & !ext) | (emo_adv & !ext);
                 let emo_z = emo_land & zwj;
@@ -282,6 +285,7 @@ impl Sink for Fused<'_> {
             };
             // A chunk that begins on a code point start closes the one before; a
             // chunk that also ends on a code point end needs no queue at all.
+            self.odd ^= kc & 1 == 1;
             let begins = starts & 1 == 1;
             let complete = kc > 0 && starts.count_ones() == kc && begins;
             if begins && self.prev_off.is_some() { self.flush(); self.prev_off = None; }

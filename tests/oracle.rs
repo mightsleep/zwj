@@ -192,7 +192,6 @@ fn passes_agree_with_the_machine() {
 }
 
 #[test]
-#[ignore = "wrong where a run of regional indicators crosses a chunk holding an odd number of code points"]
 fn fused_agrees_with_the_machine() {
     let Some(k) = kernel() else { return };
     let (syms, of) = (classes(&k.p), samples(&k));
