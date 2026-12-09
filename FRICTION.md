@@ -98,3 +98,58 @@ lookup, a byte of memberships. BITALG is not needed by the pass.
 - **The delay again.** `left_before.concat_shift(left, 63)` is `delay`
   of `scan`, a lane wide instead of a bit, with a register as its
   carry. One name would do for both.
+
+## classify
+
+Not ported. The first pass is 190 lines of intrinsics and stays that
+way, because what it makes is bytes in memory, and lanes cannot make
+bytes: a register of lanes is read with `lane(i)` or turned into a
+bitmask, and nothing stores it. The other three passes end in a word
+of bits, which is why they went through.
+
+What the pass uses, 116 calls of 26 intrinsics, against what `Lanes`
+has:
+
+| the pass does | calls | on lanes |
+|---|---|---|
+| load, splat, and, or, sub | 55 | there |
+| compare to a bitmask, plain or under a mask | 22 | `cmp_*` then `to_bitmask`, and an AND |
+| lookup in one register, `vpermb` | 5 | `shuffle`, with PSHUFB's contract |
+| shifts of 16-bit lanes and `vpternlog` to merge fields | 7 | `shl`, `shr`, `ternary` |
+| lookup in two registers, `vpermi2b` | 8 | missing |
+| select under a bitmask, `vmovdqu8 {k}` | 12 | `blend` takes lanes; no bitmask to lanes |
+| store, store under a mask | 3 | missing |
+| compress under a mask, `vpcompressb` | 1 | missing, and VBMI2 is outside `X86V4` |
+| a bit of a table picked by data, `vpshufbitqmb` | 1 | missing |
+
+- **Lanes have no way out but bits.** No store, so no kernel whose
+  result is bytes. Classes, a decoded column, a compacted buffer: all
+  of it ends in memory.
+- **No way down either.** `X86x64` does not give up its register nor
+  take one. A kernel cannot be nine parts lanes and one part
+  intrinsics, so a single missing operation keeps the whole of it
+  out, and a port cannot go piece by piece with the oracle watching.
+  This is the entry that decided the pass.
+- **A table of 128.** ASCII is two rows of 64 and one `vpermi2b`, the
+  commonest instruction in the pass: kana, the wide rows of the cache,
+  the bitmap and the Hangul table are the same. On lanes it is two
+  shuffles and a blend on bit 6, three times the work on the hottest
+  path. The 16-lane world has `lut16_nibbles` for its two tables; the
+  64-lane one has nothing.
+- **Two kinds of mask.** A compare gives lanes, `to_bitmask` gives
+  bits, and the pass thinks in bits: it shifts them, carries them
+  between chunks, counts them, and then selects lanes by them. There
+  is no road back from a bitmask to lanes, so `blend` cannot be told
+  what the pass knows.
+- **Compress.** The seam between the first pass and the second is
+  bytes in code point order. That is `vpcompressb` to memory, VBMI2,
+  with no cheap stand-in on AVX2, and it is half of what the first
+  pass is for.
+- **The cache is fine.** Eight slots of keys and rows held in
+  registers across calls would be a struct of `I::U8x64`: lanes are
+  `Copy`, and nothing more is asked of them.
+
+Three passes of four went through and cost nothing once `shuffle` drops
+its mask. This one wants five things first: a store, a raw register in
+and out, a lookup across two registers, a bitmask as a selector, and
+compress.
