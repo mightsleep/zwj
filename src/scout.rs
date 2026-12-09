@@ -180,10 +180,11 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
         // read and written as volatile: the first loop has no register to carry it in, and
         // the allocator would take one from it all the same.
         debug_assert!(from % 64 == 0);
-        let mut kept = [(from > 0 && open_before(q, text, 4 + 64 * from)) as u64, 0xFF];
+        let mut kept = [(from > 0 && open_before(q, text, 4 + 64 * from)) as u64, 0];
         let kept = kept.as_mut_ptr();
-        // The row of the script the last such chunk was in: `held` is its key.
-        let (mut row_lo, mut row_hi) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+        // The row of the script the last such chunk was in, and its key in every byte: a
+        // key no chunk has, to begin with.
+        let (mut row_lo, mut row_hi, mut held) = (_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_set1_epi8(-1));
         let e0c = _mm512_set1_epi8(0xE0u8 as i8);
         for w in from / 64..to.div_ceil(64) {
             let base = 64 * w;
@@ -227,12 +228,12 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                 let mut ok = true;
                 if leads != 0 {
                     // Every lead E0: a chunk that may be of one script.
-                    if _mm512_mask_cmpneq_epi8_mask(all, v0, e0c) == 0 { plain[w] |= 1 << (c % 64); break 'chunk false; }
+                    let e0 = _mm512_cmpeq_epi8_mask(v0, e0c);
+                    if all & !e0 == 0 { plain[w] |= 1 << (c % 64); break 'chunk false; }
                     // What follows a lead is read past it.
                     let (p, v1) = (4 + 64 * c, ld(5 + 64 * c));
                     let three_up = _mm512_cmpge_epu8_mask(v0, e0c);
                     let four = _mm512_cmpge_epu8_mask(v0, _mm512_set1_epi8(0xF0u8 as i8));
-                let e0 = _mm512_cmpeq_epi8_mask(v0, e0c);
                 let (l2, l3, l4) = (leads & !three_up, leads & three_up & !four, leads & four);
                 let mut good = 0;
                 // A table of 2048 code points: code point >> 3 is five bits of one byte and
@@ -320,7 +321,9 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
             // `opened` are the chunks a conjunct is open into. A chunk of more scripts, or
             // of marks alone, is left to the three passes.
             let (mut todo, mut done, mut opened) = (plain[w], 0u64, kept.read_volatile());
-            let (mut open_in, mut held) = (0u64, kept.add(1).read_volatile() as u8);
+            // Of the row held: whether every code point of it is one the chunk may have, and
+            // whether a linker is among them. Most rows spare a chunk both questions.
+            let (mut open_in, mut row) = (0u64, kept.add(1).read_volatile());
             while todo != 0 {
                 let i = todo.trailing_zeros() as usize;
                 todo &= todo - 1;
@@ -328,25 +331,32 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                 let (v0, v1, v2) = (ld(p), ld(p + 1), ld(p + 2));
                 let k0 = _mm512_cmplt_epi8_mask(v0, _mm512_set1_epi8(-64));
                 let (all, starts) = (_mm512_movepi8_mask(v0) & !k0, bounds[c]);
-                let mid = buf[p + 1 + all.trailing_zeros() as usize] & 0x1E;
-                if _mm512_mask_cmpneq_epi8_mask(all, _mm512_and_si512(v1, _mm512_set1_epi8(0x1E)), _mm512_set1_epi8(mid as i8)) != 0 { continue; }
-                // The row is held, and fetched where the script changes: a load from an
-                // address that comes out of the text costs a chunk half its time.
-                if mid != held {
-                    held = mid;
-                    let row = q.e0_props.as_ptr().add(64 * mid as usize) as *const __m512i;
-                    (row_lo, row_hi) = (_mm512_loadu_si512(row), _mm512_loadu_si512(row.add(1)));
+                let mids = _mm512_and_si512(v1, _mm512_set1_epi8(0x1E));
+                if _mm512_mask_cmpneq_epi8_mask(all, mids, held) != 0 {
+                    // Another script than the last chunk's, or more than one.
+                    let mid = buf[p + 1 + all.trailing_zeros() as usize] & 0x1E;
+                    let key = _mm512_set1_epi8(mid as i8);
+                    if _mm512_mask_cmpneq_epi8_mask(all, mids, key) != 0 { continue; }
+                    held = key;
+                    let at = q.e0_props.as_ptr().add(64 * mid as usize) as *const __m512i;
+                    (row_lo, row_hi) = (_mm512_loadu_si512(at), _mm512_loadu_si512(at.add(1)));
+                    let any = |b: u8| _mm512_test_epi8_mask(row_lo, _mm512_set1_epi8(b as i8)) | _mm512_test_epi8_mask(row_hi, _mm512_set1_epi8(b as i8)) != 0;
+                    let known = _mm512_test_epi8_mask(row_lo, _mm512_set1_epi8((PLAIN | MARK | LINK) as i8)) & _mm512_test_epi8_mask(row_hi, _mm512_set1_epi8((PLAIN | MARK | LINK) as i8)) == !0;
+                    row = known as u64 | (any(LINK) as u64) << 1;
                 }
                 let idx = _mm512_ternarylogic_epi32(v2, _mm512_slli_epi16(v1, 6), _mm512_set1_epi8(0x40), 0xF8);
                 let props = _mm512_permutex2var_epi8(row_lo, idx, row_hi);
                 let has = |b: u8| _mm512_mask_test_epi8_mask(all, props, _mm512_set1_epi8(b as i8));
-                let link = has(LINK);
-                let join = has(MARK) | link;
+                if row & 1 == 0 && has(PLAIN | MARK | LINK) != all { continue; }
+                let join = has(MARK | LINK);
                 // Marks alone would hand on whatever the chunk was handed.
-                if has(PLAIN) | join != all || starts & !join == 0 { continue; }
+                if starts & !join == 0 { continue; }
                 let mut gone = 0;
                 let open = opened >> i & 1 != 0;
-                if link != 0 || open {
+                // In a row with linkers every chunk asks: whether this one has any is a branch
+                // that goes either way.
+                if row & 2 != 0 || open {
+                    let link = has(LINK);
                     // GB9c on bytes: from a linker through the bytes of the linkers and
                     // marks that keep a conjunct open, onto a consonant. What is not ASCII
                     // here is of three bytes, the bytes of a code point seven times its
@@ -363,10 +373,10 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                     opened |= out << 1;
                     open_in |= out >> 63;
                 }
-                let ctl = _mm512_cmplt_epu8_mask(v0, _mm512_set1_epi8(0x20)) | _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0x7F));
                 // The byte before the text is a control. One of two bytes is not in such a
                 // chunk: it may end before the chunk or in it, and seldom is there one.
                 let (before, far) = (buf[p - 1], buf[p - 2]);
+                let ctl = _mm512_cmplt_epu8_mask(v0, _mm512_set1_epi8(0x20)) | _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0x7F));
                 let mut after = ctl << 1 | (before < 0x20 || before == 0x7F) as u64;
                 if before & 0xE0 == 0xC0 || far & 0xE0 == 0xC0 {
                     let ctl2 = |i: usize| (0xC2..0xE0).contains(&buf[i]) && {
@@ -379,7 +389,7 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                 done |= 1 << i;
             }
             kept.write_volatile(open_in);
-            kept.add(1).write_volatile(held as u64);
+            kept.add(1).write_volatile(row);
             // A conjunct open into a chunk that did not look for it.
             plain[w] = (acc | done) & !(opened & !done);
         }
