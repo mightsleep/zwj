@@ -46,7 +46,7 @@ fn main() {
         let agree = (0..words).all(|i| { let v = if n - 64 * i >= 64 { !0 } else { (1u64 << (n - 64 * i)) - 1 }; (chk[i] ^ b.brk[i]) & v == 0 });
         let (t2b, _) = bench(reps, || { unsafe { pass2b(&q, &b.cps, n, &mut b.brk, &mut fast, &mut SOT.clone()) }; 0 });
         eprintln!("{name}: pass2b {:.1} ns / 64 cp, agrees with pass2: {agree}, fast words {:.0}%", t2b * 1e9 / (reps * n / 64) as f64, 100.0 * (fast as f64 / (reps + 1) as f64) / words as f64);
-        let (t3, _) = bench(reps, || { unsafe { pass3(&b.brk, &b.starts, &mut b.bounds) }; 0 });
+        let (t3, _) = bench(reps, || { hakmem::dispatch!(|cpu| zwj::deposit::deposit(cpu, &b.brk, &b.starts, &mut b.bounds)); 0 });
         eprintln!("{name}: ns per 64 cp: pass1 {:.1}  pass2 {:.1}  pass3 {:.1}  (cps {n})", tc * 1e9 / (reps * n / 64) as f64, t2 * 1e9 / (reps * n / 64) as f64, t3 * 1e9 / (reps * n / 64) as f64);
         let three = b.bounds.clone();
         let (_, fast_c, ascii_c) = fused(&t, &q, &text, &mut b, &mut st);

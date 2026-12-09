@@ -2,6 +2,7 @@
 //! modules are the passes as they were measured, not an API.
 
 pub mod classify;
+pub mod deposit;
 pub mod pipeline;
 pub mod rules;
 pub mod ucd;

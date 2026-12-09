@@ -6,6 +6,7 @@
 use std::arch::x86_64::*;
 
 use crate::classify::*;
+use crate::deposit::deposit;
 use crate::rules::*;
 
 /// Membership words: bit c set when class id c is in the mask.
@@ -42,17 +43,6 @@ pub unsafe fn pass2(w: &Words, cps: &[u8], n: usize, brk: &mut [u64]) {
     }
 }
 
-#[target_feature(enable = "bmi2")]
-pub unsafe fn pass3(brk: &[u64], starts: &[u64], bounds: &mut [u64]) {
-    let mut pos = 0usize;
-    for (c, &s) in starts.iter().enumerate() {
-        let (q, r) = (pos / 64, pos % 64);
-        let bits = if r == 0 { brk[q] } else { brk[q] >> r | brk[q + 1] << (64 - r) };
-        bounds[c] = _pdep_u64(bits, s);
-        pos += s.count_ones() as usize;
-    }
-}
-
 pub struct Bufs { pub buf: Vec<u8>, pub cps: Vec<u8>, pub starts: Vec<u64>, pub brk: Vec<u64>, pub bounds: Vec<u64> }
 
 pub fn bufs(text: &str) -> Bufs {
@@ -71,8 +61,8 @@ pub fn pipeline(t: &Tables, q: &Pass2, text: &str, b: &mut Bufs, st: &mut Stats)
         let n = s.n;
         let mut fast = 0;
         pass2b(q, &b.cps, n, &mut b.brk, &mut fast, &mut SOT.clone());
-        pass3(&b.brk, &b.starts, &mut b.bounds);
     }
+    hakmem::dispatch!(|cpu| deposit(cpu, &b.brk, &b.starts, &mut b.bounds));
     b.bounds.iter().map(|x| x.count_ones() as usize).sum()
 }
 
@@ -319,6 +309,8 @@ pub fn fused(t: &Tables, q: &Pass2, text: &str, b: &mut Bufs, st: &mut Stats) ->
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2")]
 pub unsafe fn segmented(t: &Tables, q: &Pass2, ascii_cls: &[u8; 128], text: &str, b: &mut Bufs, st: &mut Stats, cache: &mut Cache, segs: &mut u64, runs: bool) -> usize {
     unsafe {
+        // The features this function is compiled with, as hakmem's token.
+        let cpu = hakmem::isa::X86V4::detect().expect("x86-64-v4");
         let bytes = text.as_bytes();
         let len = bytes.len();
         let chunks = len.div_ceil(64);
@@ -369,7 +361,7 @@ pub unsafe fn segmented(t: &Tables, q: &Pass2, ascii_cls: &[u8; 128], text: &str
                 let n = s.n;
                 let mut fast = 0;
                 pass2b(q, &b.cps, n, &mut b.brk, &mut fast, &mut prev);
-                pass3(&b.brk, &b.starts[c..end], &mut b.bounds[c..end]);
+                deposit(cpu, &b.brk, &b.starts[c..end], &mut b.bounds[c..end]);
                 c = end;
             }
         }

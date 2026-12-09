@@ -46,6 +46,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80bb028c8b4148c9ee0cca68fcd9add6044e81d3619f48577ddf13a263d047a2"
 
 [[package]]
+name = "hakmem"
+version = "0.3.0"
+
+[[package]]
 name = "icu_collections"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -375,6 +379,7 @@ dependencies = [
  "bstr",
  "fast-grapheme-segmenter",
  "finl_unicode",
+ "hakmem",
  "icu_segmenter",
  "unicode-segmentation",
  "xutf",
