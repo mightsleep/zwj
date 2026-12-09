@@ -338,14 +338,15 @@ pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, text: &st
         let bytes = text.as_bytes();
         let len = bytes.len();
         let chunks = len.div_ceil(64);
-        // A word of chunks at a time. Where the scout finds little, it is not asked
-        // about the next word, then the next two, up to eight: a text with nothing
+        // A word of chunks at a time. Where the scout finds few chunks in runs worth
+        // leaving a stretch for, it is not asked about the next word, then the next two, up to eight: a text with nothing
         // plain in it pays for a ninth of the scouting.
         let (mut skip, mut wait) = (0usize, 0usize);
         for w in 0..chunks.div_ceil(64) {
             if wait > 0 { wait -= 1; b.plain[w] = 0; continue; }
             crate::scout::scout(pl, &b.buf, len, 64 * w, (64 * w + 64).min(chunks), &mut b.bounds, &mut b.plain);
-            if b.plain[w].count_ones() < 16 { skip = (2 * skip).clamp(1, 8); wait = skip; } else { skip = 0; }
+            let p = b.plain[w];
+            if (p & p >> 1 & p >> 2 & p >> 3).count_ones() < 16 { skip = (2 * skip).clamp(1, 8); wait = skip; } else { skip = 0; }
         }
         let mut before = true;
         for (f, &p) in b.fast.iter_mut().zip(&b.plain).take(chunks.div_ceil(64)) {
@@ -361,6 +362,15 @@ pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, text: &st
             if run < chunks && run_end - run < 4 { c = run_end; continue; }
             if from < run {
                 *segs += 1;
+                // A stretch is entered after a plain code point, which hands on no scan
+                // but its own class. After a mark it starts a chunk earlier.
+                while from > 0 {
+                    let mut i = if cont(64 * from) { 64 * from } else { 64 * from - 1 };
+                    while cont(i) { i -= 1; }
+                    let cp = text[i..].chars().next().unwrap() as usize;
+                    if !pl.marks[t.rows[t.block_row[cp >> 6] as usize][cp & 63] as usize] { break; }
+                    from -= 1;
+                }
                 let (start, end) = (64 * from, (64 * run).min(len));
                 // A code point that starts in the stretch ends in it for the classes.
                 let over = (end..len).take_while(|&i| cont(i)).count();

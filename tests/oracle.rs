@@ -87,7 +87,7 @@ fn formula_agrees_with_the_machine() {
 
 // The passes.
 
-struct Kernel { p: Vec<Sym>, t: Tables, q: Pass2, ascii: [u8; 128] }
+struct Kernel { p: Vec<Sym>, t: Tables, q: Pass2, ascii: [u8; 128], pl: zwj::scout::Plain }
 
 /// None, and a line on stderr, where the passes cannot run.
 fn kernel() -> Option<Kernel> {
@@ -98,7 +98,8 @@ fn kernel() -> Option<Kernel> {
     let t = Tables::from_bytes(&table_bytes(&p));
     let q = pass2_tables(&t, &words(&t));
     let ascii = core::array::from_fn(|c| t.rows[t.block_row[c >> 6] as usize][c & 63]);
-    Some(Kernel { p, t, q, ascii })
+    let pl = zwj::scout::plain(&t);
+    Some(Kernel { p, t, q, ascii, pl })
 }
 
 fn offsets(bounds: &[u64]) -> Vec<usize> {
@@ -119,11 +120,17 @@ fn starts(k: &Kernel, text: &str) -> Vec<usize> {
     three
 }
 
+/// Cluster starts by the three passes alone.
+fn three_passes(k: &Kernel, text: &str) -> Vec<usize> {
+    let mut b = bufs(text);
+    pipeline(&k.t, &k.q, text, &mut b, &mut Stats::default());
+    offsets(&b.bounds)
+}
+
 /// Cluster starts by the scout and the three passes on what it leaves.
 fn leveled_starts(k: &Kernel, text: &str) -> Vec<usize> {
     let mut b = bufs(text);
-    let pl = zwj::scout::plain(&k.t);
-    unsafe { zwj::pipeline::leveled(&k.t, &k.q, &pl, text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
+    unsafe { zwj::pipeline::leveled(&k.t, &k.q, &k.pl, text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
     offsets(&b.bounds)
 }
 
@@ -200,30 +207,75 @@ fn passes_agree_with_the_machine() {
     }
 }
 
-/// Every code point alone, a chunk full of it: the scout may call the chunk
-/// plain only where the class breaks always, and does for the letters it is
-/// there for.
+/// Every code point between two letters, a chunk full of the three: the
+/// scout may call the chunk plain only where the code point breaks always
+/// or is a mark, and its bounds are then the machine's. It does for the
+/// letters and the marks it is there for.
 #[test]
 fn scout_takes_no_code_point_that_joins() {
     let Some(k) = kernel() else { return };
-    let (pl, always) = (zwj::scout::plain(&k.t), zwj::scout::always(&k.t));
+    let (pl, always, marks) = (&k.pl, zwj::scout::always(&k.t), zwj::scout::marks(&k.t));
     let plain = |c: char| {
-        let text: String = core::iter::repeat_n(c, 192usize.div_ceil(c.len_utf8()) + 1).collect();
+        let text: String = core::iter::repeat_n(['a', c, 'b'], 192usize.div_ceil(c.len_utf8() + 2) + 1).flatten().collect();
         let mut b = bufs(&text);
-        unsafe { zwj::scout::scout(&pl, &b.buf, text.len(), 0, text.len().div_ceil(64), &mut b.bounds, &mut b.plain) };
-        b.plain[0] >> 1 & 1 == 1
+        unsafe { zwj::scout::scout(pl, &b.buf, text.len(), 0, text.len().div_ceil(64), &mut b.bounds, &mut b.plain) };
+        let took = b.plain[0] >> 1 & 1 == 1;
+        if took {
+            let mut want = 0u64;
+            for i in three_passes(&k, &text).into_iter().filter(|i| (64..128).contains(i)) { want |= 1 << (i - 64); }
+            assert_eq!(b.bounds[1], want, "U+{:04X}", c as u32);
+        }
+        took
     };
     let mut taken = 0;
     for c in (0..0x110000).filter_map(char::from_u32) {
         let cp = c as usize;
-        let breaks = always[k.t.rows[k.t.block_row[cp >> 6] as usize][cp & 63] as usize];
+        let class = k.t.rows[k.t.block_row[cp >> 6] as usize][cp & 63] as usize;
+        let calm = always[class] || marks[class];
         let p = plain(c);
-        assert!(breaks || !p, "U+{cp:04X} joins and the scout took it");
-        taken += (breaks && p) as usize;
+        assert!(calm || !p, "U+{cp:04X} joins and the scout took it");
+        taken += (calm && p) as usize;
     }
-    for c in "a\nяé—、むアﾊ中한힣😀".chars() { assert!(plain(c), "{c:?} left to the passes"); }
-    // Most of what breaks always is taken; the rest is the private use planes and the dense leads.
+    for c in "\nяé—、むアﾊ中한힣😀\u{301}\u{64E}\u{200C}\u{E34}\u{BBE}\u{93E}\u{3099}\u{FE0F}".chars() { assert!(plain(c), "{c:?} left to the passes"); }
+    // Most of what is calm is taken; the rest is the private use planes and the dense leads.
     assert!(taken > 800_000, "{taken}");
+}
+
+/// A stretch entered after a mark: the scan the mark is in the middle of is
+/// not lost, at any offset of the end of the run before it.
+#[test]
+fn stretch_after_a_mark_keeps_the_scan() {
+    let Some(k) = kernel() else { return };
+    for seq in ["\u{1F469}\u{FE0F}\u{200D}\u{1F467}", "\u{915}\u{93C}\u{94D}\u{915}", "\u{1F469}\u{301}\u{301}\u{200D}\u{1F467}"] {
+        for pad in 0..130 {
+            let text = format!("{}{seq}{}", "x".repeat(300 + pad), "y".repeat(300));
+            assert_eq!(leveled_starts(&k, &text), three_passes(&k, &text), "{seq:?} pad {pad}");
+        }
+    }
+}
+
+/// A mark after a control starts a cluster, after anything else it does not,
+/// and the scout looks for the controls of one byte and of two itself, at
+/// every offset in a chunk and across its end.
+#[test]
+fn scout_breaks_a_mark_after_a_control() {
+    let Some(k) = kernel() else { return };
+    let pl = &k.pl;
+    for before in ['a', '\n', '\u{7F}', '\u{85}', '\u{AD}', '\u{61C}', 'é', '中', '\u{200B}', '\u{FEFF}'] {
+        for mark in ['\u{301}', '\u{E34}', '\u{3099}'] {
+            for pad in 0..70 {
+                let text = format!("{}{before}{mark}{}", "x".repeat(60 + pad), "y".repeat(200));
+                let mut b = bufs(&text);
+                let chunks = text.len().div_ceil(64);
+                unsafe { zwj::scout::scout(pl, &b.buf, text.len(), 0, chunks, &mut b.bounds, &mut b.plain) };
+                let mut want = vec![0u64; chunks];
+                for i in three_passes(&k, &text) { if i < text.len() { want[i / 64] |= 1 << (i % 64); } }
+                for c in 1..chunks {
+                    if b.plain[0] >> c & 1 == 1 && b.plain[0] >> (c - 1) & 1 == 1 { assert_eq!(b.bounds[c], want[c], "{before:?} {mark:?} pad {pad} chunk {c}"); }
+                }
+            }
+        }
+    }
 }
 
 /// Long stretches the scout takes, of every UTF-8 length and with the line
