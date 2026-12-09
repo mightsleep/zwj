@@ -250,7 +250,7 @@ pub fn fused(t: &Tables, q: &Pass2, text: &str, b: &mut Bufs, st: &mut Stats) ->
 /// everywhere but CR LF, the pair table for the first byte of the run), the
 /// chunks between them through the three passes. Segment edges are code point
 /// edges, so only the class of the last code point crosses them.
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2,bmi1,popcnt,lzcnt")]
 pub unsafe fn segmented(t: &Tables, q: &Pass2, ascii_cls: &[u8; 128], text: &str, b: &mut Bufs, st: &mut Stats, cache: &mut Cache, segs: &mut u64, runs: bool) -> usize {
     unsafe {
         // The features this function is compiled with, as hakmem's token.

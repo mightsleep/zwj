@@ -79,14 +79,14 @@ impl Cache {
 }
 
 /// `buf` = 4 bytes of padding, the text, 128 bytes of padding.
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2,bmi1,popcnt,lzcnt")]
 pub unsafe fn simd<S: Sink>(t: &Tables, buf: &[u8], len: usize, sink: &mut S, st: &mut Stats) {
     unsafe { simd_cached(t, buf, len, sink, st, &mut Cache::new()) }
 }
 
 /// As `simd`, with the caller's row cache.
 #[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2,bmi1,popcnt,lzcnt")]
 pub unsafe fn simd_cached<S: Sink>(t: &Tables, buf: &[u8], len: usize, sink: &mut S, st: &mut Stats, cache: &mut Cache) {
     unsafe {
         let ld = |p: usize| _mm512_loadu_si512(buf.as_ptr().add(p) as *const _);
