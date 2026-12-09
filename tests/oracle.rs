@@ -469,3 +469,33 @@ fn padding_is_read_not_trusted() {
         for back in backs { assert!(run(text, &[0; 4], back) == clean, "{back:x?} after {text:?}"); }
     }
 }
+
+/// The arrays a pass works in are written before they are read: after a
+/// longer text of another script, and full of ones, they give what new
+/// ones give. So they can be kept from one text to the next.
+#[test]
+fn work_arrays_are_written_before_they_are_read() {
+    let Some(k) = kernel() else { return };
+    let parts = ["word ", "e\u{301}", "🇨🇿", "🇩", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "ᄀ", "\r\n", "\u{301}", "🚀", "中文", "\u{600}", "สวัสดี"];
+    let mut seed = 33u64;
+    let mut rnd = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+    let mut texts = vec![String::new()];
+    for _ in 0..3000 {
+        let (mut text, len, few) = (String::new(), [1, 60, 70, 300, 5000, 20000][rnd(6)], [rnd(parts.len()), rnd(parts.len())]);
+        while text.len() < len { text.push_str(parts[if rnd(5) == 0 { rnd(parts.len()) } else { few[rnd(2)] }]); }
+        texts.push(text);
+    }
+    texts.extend(fs::read_dir("corpus").into_iter().flatten().map(|e| fs::read_to_string(e.unwrap().path()).unwrap()));
+    let mut kept = zwj::pipeline::Bufs::default();
+    for (i, text) in texts.iter().enumerate() {
+        kept.copy(text);
+        // Every third time over ones, else over what the text before left.
+        if i % 3 == 0 {
+            kept.cps.fill(0xFF);
+            for v in [&mut kept.starts, &mut kept.brk, &mut kept.plain, &mut kept.fast] { v.fill(!0); }
+        }
+        unsafe { zwj::pipeline::leveled(&k.t, &k.q, &k.pl, text, &mut kept, &mut Stats::default(), &mut Cache::new(), &mut 0) };
+        assert_eq!(kept.bounds.len(), text.len().div_ceil(64));
+        assert!(offsets(&kept.bounds) == leveled_starts(&k, text), "text {i} of {} bytes", text.len());
+    }
+}

@@ -163,3 +163,23 @@ fn a_text_passed_where_it_lies_has_its_clusters() {
     // Nowhere to enter, nowhere to leave.
     for text in ["\u{301}".repeat(400), "🇨".repeat(200), format!("abcd{}", "\u{200D}".repeat(300)), format!("{}abcd", "🇨".repeat(301))] { check(&s.clusters(&text), &text); }
 }
+
+/// One segmenter, many threads: the arrays it keeps are one caller's at a
+/// time, and the others work in their own.
+#[test]
+fn threads_share_a_segmenter() {
+    let Some(s) = segmenter() else { return };
+    let texts: Vec<String> = ["word e\u{301} ", "👩🏽\u{200D}🚀🇨🇿", "क\u{94D}ष 한 ", "中文 สวัสดี "].iter().enumerate().map(|(i, p)| p.repeat(900 + 700 * i)).collect();
+    std::thread::scope(|scope| {
+        for text in &texts {
+            let s = &s;
+            scope.spawn(move || {
+                let want: Vec<usize> = text.grapheme_indices(true).map(|g| g.0).collect();
+                for round in 0..300 {
+                    let part = &text[..text.floor_char_boundary(text.len() - 37 * round)];
+                    assert!(s.clusters(part).offsets().eq(want.iter().copied().take_while(|&i| i < part.len())));
+                }
+            });
+        }
+    });
+}

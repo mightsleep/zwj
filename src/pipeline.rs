@@ -44,7 +44,40 @@ pub unsafe fn pass2(w: &Words, cps: &[u8], n: usize, brk: &mut [u64]) {
     }
 }
 
+#[derive(Default)]
 pub struct Bufs { pub buf: Vec<u8>, pub cps: Vec<u8>, pub starts: Vec<u64>, pub brk: Vec<u64>, pub bounds: Vec<u64>, pub plain: Vec<u64>, pub fast: Vec<u64> }
+
+impl Bufs {
+    /// Room for a text of `len` bytes in arrays that held another: they
+    /// are not cleared, a pass writes what it reads of them. But
+    /// `bounds`, which a pass adds to: that one is new, and the caller's
+    /// to keep.
+    pub fn fit(&mut self, len: usize) {
+        let chunks = len.div_ceil(64);
+        // New where too short, and not grown: what was in them is not wanted,
+        // and zeros asked of the allocator are pages not yet touched.
+        if self.cps.len() < len + 128 { self.cps = vec![0; len + 128]; }
+        if self.starts.len() < chunks { self.starts = vec![0; chunks]; }
+        if self.brk.len() < len / 64 + 3 { self.brk = vec![0; len / 64 + 3]; }
+        if self.plain.len() < chunks / 64 + 1 { self.plain = vec![0; chunks / 64 + 1]; }
+        if self.fast.len() < chunks / 64 + 1 { self.fast = vec![0; chunks / 64 + 1]; }
+        self.bounds = vec![0; chunks];
+    }
+
+    /// `fit`, and the text copied into `buf` with zeros around it.
+    pub fn copy(&mut self, text: &str) {
+        self.fit(text.len());
+        self.buf.clear();
+        self.buf.extend_from_slice(&[0u8; BEFORE]);
+        self.buf.extend_from_slice(text.as_bytes());
+        self.buf.extend_from_slice(&[0u8; AFTER]);
+    }
+
+    /// Bytes held.
+    pub fn held(&self) -> usize {
+        self.buf.capacity() + self.cps.capacity() + 8 * (self.starts.capacity() + self.brk.capacity() + self.plain.capacity() + self.fast.capacity())
+    }
+}
 
 /// Bytes a pass reads before the text it is given.
 pub const BEFORE: usize = 4;

@@ -10,11 +10,12 @@
 //! lets a whole text be passed where it lies and not from a copy.
 
 use crate::classify::{Cache, Stats, Tables};
-use crate::pipeline::{AFTER, BEFORE, Bufs, Pass2, bufs, leveled_on, pass2_tables, work, words};
+use crate::pipeline::{AFTER, BEFORE, Bufs, Pass2, leveled_on, pass2_tables, words};
 use crate::scout::{plain, Plain};
 use crate::pieces::Pieces;
 use crate::ucd::{GCBS, INCBS, START, Sym, intern, step};
 use core::ops::Range;
+use std::sync::Mutex;
 use hakmem::Words;
 
 /// The tables of the passes, built once.
@@ -26,7 +27,14 @@ pub struct Segmenter {
     /// whatever the state before it.
     resets: Vec<bool>,
     copy_below: usize,
+    /// What a pass works in, kept from one text to the next. A lock that
+    /// is never waited for: a call that finds it taken works in its own.
+    kept: Mutex<Bufs>,
 }
+
+/// The most bytes of work arrays kept between calls; a text that needed
+/// more has them freed after it.
+const KEEP: usize = 1 << 22;
 
 /// The classes that forget: worked out from the machine, over every state
 /// it can be in, not written down.
@@ -64,7 +72,7 @@ impl Segmenter {
             && is_x86_feature_detected!("bmi2");
         have.then(|| {
             let (q, pl, resets) = (pass2_tables(&t, &words(&t)), plain(&t), resets(&t.names));
-            Segmenter { t, q, pl, resets, copy_below: 1 << 14 }
+            Segmenter { t, q, pl, resets, copy_below: 1 << 14, kept: Mutex::new(Bufs::default()) }
         })
     }
 
@@ -73,6 +81,16 @@ impl Segmenter {
     /// one, and under some 16 KiB, the default, the copy costs less.
     pub fn copy_below(self, bytes: usize) -> Segmenter {
         Segmenter { copy_below: bytes, ..self }
+    }
+
+    /// With the arrays the passes work in, kept or new.
+    fn work<R>(&self, f: impl FnOnce(&mut Bufs) -> R) -> R {
+        let Ok(mut kept) = self.kept.try_lock() else { return f(&mut Bufs::default()) };
+        let r = f(&mut kept);
+        if kept.held() > KEEP {
+            *kept = Bufs::default();
+        }
+        r
     }
 
     /// With the tables read from `ucd/tables.bin`, as the binaries read them.
@@ -98,11 +116,12 @@ impl Segmenter {
     }
 
     /// A bit at every byte of `text` where a cluster starts, from a copy of it.
-    fn copied(&self, text: &str) -> Vec<u64> {
-        let mut b = bufs(text);
+    fn copied(&self, text: &str, b: &mut Bufs) -> Vec<u64> {
+        b.copy(text);
         let buf = core::mem::take(&mut b.buf);
-        self.pass(text, &buf, &mut b);
-        b.bounds
+        self.pass(text, &buf, b);
+        b.buf = buf;
+        core::mem::take(&mut b.bounds)
     }
 
     /// A bit at every byte of `text` where a cluster starts.
@@ -114,33 +133,37 @@ impl Segmenter {
     /// few hundred bytes, from copies. Each pass is right after its first
     /// code point, and the three overlap by one.
     fn bits(&self, text: &str) -> Vec<u64> {
+        self.work(|b| self.bits_in(text, b))
+    }
+
+    fn bits_in(&self, text: &str, b: &mut Bufs) -> Vec<u64> {
         let (bytes, len) = (text.as_bytes(), text.len());
         if len < self.copy_below {
-            return self.copied(text);
+            return self.copied(text, b);
         }
         // Where the middle starts: at least `BEFORE` in, and within the first word of the bitmap.
         let enter = text.char_indices().take_while(|&(i, _)| i < 64).find(|&(i, c)| i >= BEFORE && self.resets[self.class(c)]);
         // Where the end starts: the middle goes one code point on, and has `AFTER` bytes after that.
         let last = len.saturating_sub(AFTER + 4);
         let leave = text[..text.floor_char_boundary(last)].char_indices().rev().take(64).find(|&(_, c)| self.resets[self.class(c)]);
-        let (Some((e, first)), Some((t, over))) = (enter, leave) else { return self.copied(text) };
+        let (Some((e, first)), Some((t, over))) = (enter, leave) else { return self.copied(text, b) };
         if t <= e + first.len_utf8() {
-            return self.copied(text);
+            return self.copied(text, b);
         }
         let until = t + over.len_utf8();
-        let mut b = work(until - e);
-        self.pass(&text[e..until], &bytes[e - BEFORE..until + AFTER], &mut b);
+        b.fit(until - e);
+        self.pass(&text[e..until], &bytes[e - BEFORE..until + AFTER], b);
         // The bitmap of the middle is the bitmap of the text, `e` bits down.
-        let mut bits = b.bounds;
+        let mut bits = core::mem::take(&mut b.bounds);
         bits.resize(len.div_ceil(64), 0);
         for w in (1..bits.len()).rev() {
             bits[w] = bits[w] << e | bits[w - 1] >> (64 - e);
         }
         // Up to the code point the middle starts at, the start says.
         let keep = !0u64 >> (63 - e);
-        bits[0] = bits[0] << e & !keep | self.copied(&text[..e + first.len_utf8()])[0] & keep;
+        bits[0] = bits[0] << e & !keep | self.copied(&text[..e + first.len_utf8()], b)[0] & keep;
         // After the one the end starts at, the end says; the middle said the same up to its own end.
-        for (w, &x) in self.copied(&text[t..]).iter().enumerate() {
+        for (w, &x) in self.copied(&text[t..], b).iter().enumerate() {
             let mut x = if w == 0 { x & !1 } else { x };
             while x != 0 {
                 let i = t + 64 * w + x.trailing_zeros() as usize;
