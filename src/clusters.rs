@@ -6,10 +6,11 @@
 //! What the rules remember, they remember through runs of Extend, ZWJ and
 //! regional indicators: after any other code point the machine is in one
 //! state whatever came before. [`Segmenter::clusters_in`] walks back to
-//! such a code point and starts there, as at the start of a text.
+//! such a code point and starts there, as at the start of a text. The same
+//! lets a whole text be passed where it lies and not from a copy.
 
 use crate::classify::{Cache, Stats, Tables};
-use crate::pipeline::{bufs, leveled, pass2_tables, words, Pass2};
+use crate::pipeline::{AFTER, BEFORE, Bufs, Pass2, bufs, leveled_on, pass2_tables, work, words};
 use crate::scout::{plain, Plain};
 use crate::pieces::Pieces;
 use crate::ucd::{GCBS, INCBS, START, Sym, intern, step};
@@ -24,6 +25,7 @@ pub struct Segmenter {
     /// Per class id: the state after a code point of the class is one,
     /// whatever the state before it.
     resets: Vec<bool>,
+    copy_below: usize,
 }
 
 /// The classes that forget: worked out from the machine, over every state
@@ -62,8 +64,15 @@ impl Segmenter {
             && is_x86_feature_detected!("bmi2");
         have.then(|| {
             let (q, pl, resets) = (pass2_tables(&t, &words(&t)), plain(&t), resets(&t.names));
-            Segmenter { t, q, pl, resets }
+            Segmenter { t, q, pl, resets, copy_below: 1 << 14 }
         })
+    }
+
+    /// Texts of fewer bytes than this are passed from a copy: where a text
+    /// lies its ends are passed apart from its middle, three passes for
+    /// one, and under some 16 KiB, the default, the copy costs less.
+    pub fn copy_below(self, bytes: usize) -> Segmenter {
+        Segmenter { copy_below: bytes, ..self }
     }
 
     /// With the tables read from `ucd/tables.bin`, as the binaries read them.
@@ -71,28 +80,81 @@ impl Segmenter {
         Segmenter::new(crate::classify::load())
     }
 
-    /// The clusters of a text. One pass over it, and a copy of it for the
-    /// pass to read past the ends of: the prototype's, not the method's.
+    /// The clusters of a text. The pass reads the text where it lies, but
+    /// for its two ends, which it reads from a copy with room around them.
     pub fn clusters<'a>(&self, text: &'a str) -> Clusters<'a> {
-        let mut bits = self.bits(text);
-        bits.truncate(text.len().div_ceil(64));
-        Pieces::from_bits(text, bits)
+        Pieces::from_bits(text, self.bits(text))
+    }
+
+    fn class(&self, c: char) -> usize {
+        self.t.rows[self.t.block_row[c as usize >> 6] as usize][c as usize & 63] as usize
+    }
+
+    /// The pass over a text in `buf`, as `leveled_on` wants it.
+    fn pass(&self, text: &str, buf: &[u8], b: &mut Bufs) {
+        let (mut st, mut segs) = (Stats::default(), 0);
+        // SAFETY: `new` saw the features the passes are compiled for.
+        unsafe { leveled_on(&self.t, &self.q, &self.pl, text, buf, b, &mut st, &mut Cache::new(), &mut segs) };
+    }
+
+    /// A bit at every byte of `text` where a cluster starts, from a copy of it.
+    fn copied(&self, text: &str) -> Vec<u64> {
+        let mut b = bufs(text);
+        let buf = core::mem::take(&mut b.buf);
+        self.pass(text, &buf, &mut b);
+        b.bounds
     }
 
     /// A bit at every byte of `text` where a cluster starts.
+    ///
+    /// The pass reads a few bytes before its text and many after. So the
+    /// middle of the text is passed where it lies, from a code point the
+    /// rules forget at near the start to one near the end, with the text
+    /// around for the bytes the pass reads past it; and the two ends, a
+    /// few hundred bytes, from copies. Each pass is right after its first
+    /// code point, and the three overlap by one.
     fn bits(&self, text: &str) -> Vec<u64> {
-        let mut b = bufs(text);
-        let (mut st, mut segs) = (Stats::default(), 0);
-        // SAFETY: `new` saw the features the passes are compiled for.
-        unsafe { leveled(&self.t, &self.q, &self.pl, text, &mut b, &mut st, &mut Cache::new(), &mut segs) };
-        b.bounds
+        let (bytes, len) = (text.as_bytes(), text.len());
+        if len < self.copy_below {
+            return self.copied(text);
+        }
+        // Where the middle starts: at least `BEFORE` in, and within the first word of the bitmap.
+        let enter = text.char_indices().take_while(|&(i, _)| i < 64).find(|&(i, c)| i >= BEFORE && self.resets[self.class(c)]);
+        // Where the end starts: the middle goes one code point on, and has `AFTER` bytes after that.
+        let last = len.saturating_sub(AFTER + 4);
+        let leave = text[..text.floor_char_boundary(last)].char_indices().rev().take(64).find(|&(_, c)| self.resets[self.class(c)]);
+        let (Some((e, first)), Some((t, over))) = (enter, leave) else { return self.copied(text) };
+        if t <= e + first.len_utf8() {
+            return self.copied(text);
+        }
+        let until = t + over.len_utf8();
+        let mut b = work(until - e);
+        self.pass(&text[e..until], &bytes[e - BEFORE..until + AFTER], &mut b);
+        // The bitmap of the middle is the bitmap of the text, `e` bits down.
+        let mut bits = b.bounds;
+        bits.resize(len.div_ceil(64), 0);
+        for w in (1..bits.len()).rev() {
+            bits[w] = bits[w] << e | bits[w - 1] >> (64 - e);
+        }
+        // Up to the code point the middle starts at, the start says.
+        let keep = !0u64 >> (63 - e);
+        bits[0] = bits[0] << e & !keep | self.copied(&text[..e + first.len_utf8()])[0] & keep;
+        // After the one the end starts at, the end says; the middle said the same up to its own end.
+        for (w, &x) in self.copied(&text[t..]).iter().enumerate() {
+            let mut x = if w == 0 { x & !1 } else { x };
+            while x != 0 {
+                let i = t + 64 * w + x.trailing_zeros() as usize;
+                bits[i / 64] |= 1 << (i % 64);
+                x &= x - 1;
+            }
+        }
+        bits
     }
 
     /// The start of the last code point before byte `at` whose class
     /// forgets, or 0.
     fn reset_before(&self, text: &str, at: usize) -> usize {
-        let class = |c: char| self.t.rows[self.t.block_row[c as usize >> 6] as usize][c as usize & 63];
-        text[..at].char_indices().rev().find(|&(_, c)| self.resets[class(c) as usize]).map_or(0, |(i, _)| i)
+        text[..at].char_indices().rev().find(|&(_, c)| self.resets[self.class(c)]).map_or(0, |(i, _)| i)
     }
 
     /// The clusters of the bytes `range` of `text`, and the byte where the

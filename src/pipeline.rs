@@ -46,12 +46,24 @@ pub unsafe fn pass2(w: &Words, cps: &[u8], n: usize, brk: &mut [u64]) {
 
 pub struct Bufs { pub buf: Vec<u8>, pub cps: Vec<u8>, pub starts: Vec<u64>, pub brk: Vec<u64>, pub bounds: Vec<u64>, pub plain: Vec<u64>, pub fast: Vec<u64> }
 
+/// Bytes a pass reads before the text it is given.
+pub const BEFORE: usize = 4;
+/// Bytes a pass reads after the text it is given.
+pub const AFTER: usize = 128;
+
 pub fn bufs(text: &str) -> Bufs {
-    let len = text.len();
-    let mut buf = vec![0u8; 4];
+    let mut buf = Vec::with_capacity(BEFORE + text.len() + AFTER);
+    buf.extend_from_slice(&[0u8; BEFORE]);
     buf.extend_from_slice(text.as_bytes());
-    buf.extend_from_slice(&[0u8; 128]);
+    buf.extend_from_slice(&[0u8; AFTER]);
+    Bufs { buf, ..work(text.len()) }
+}
+
+/// What the passes write, for a text of `len` bytes read where it lies:
+/// `buf` is empty.
+pub fn work(len: usize) -> Bufs {
     let chunks = len.div_ceil(64);
+    let buf = Vec::new();
     Bufs { buf, cps: vec![0; len + 128], starts: vec![0; chunks], brk: vec![0; len / 64 + 3], bounds: vec![0; chunks], plain: vec![0; chunks / 64 + 1], fast: vec![0; chunks / 64 + 1] }
 }
 
@@ -333,6 +345,20 @@ fn find(w: &[u64], from: usize, end: usize, want: bool) -> usize {
 /// the code point before it and nothing else: that one breaks always too.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2,bmi1,popcnt,lzcnt")]
 pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, text: &str, b: &mut Bufs, st: &mut Stats, cache: &mut Cache, segs: &mut u64) -> usize {
+    let buf = core::mem::take(&mut b.buf);
+    let n = unsafe { leveled_on(t, q, pl, text, &buf, b, st, cache, segs) };
+    b.buf = buf;
+    n
+}
+
+/// [`leveled`] with the text where the caller has it: `buf` is `BEFORE`
+/// bytes, the text, and `AFTER` bytes. The bytes around the text are read
+/// and need not be zeros: they may be the text it is a part of, whole
+/// characters on both sides. Then the bit of byte 0 is not to be used,
+/// and the part is to start at a code point the rules forget at.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2,bmi1,popcnt,lzcnt")]
+pub unsafe fn leveled_on(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, text: &str, buf: &[u8], b: &mut Bufs, st: &mut Stats, cache: &mut Cache, segs: &mut u64) -> usize {
+    assert!(buf.len() == BEFORE + text.len() + AFTER);
     unsafe {
         let cpu = hakmem::isa::X86V4::detect().expect("x86-64-v4");
         let bytes = text.as_bytes();
@@ -344,7 +370,7 @@ pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, text: &st
         let (mut skip, mut wait) = (0usize, 0usize);
         for w in 0..chunks.div_ceil(64) {
             if wait > 0 { wait -= 1; b.plain[w] = 0; continue; }
-            crate::scout::scout(pl, &b.buf, len, 64 * w, (64 * w + 64).min(chunks), &mut b.bounds, &mut b.plain);
+            crate::scout::scout(pl, buf, len, 64 * w, (64 * w + 64).min(chunks), &mut b.bounds, &mut b.plain);
             let p = b.plain[w];
             if (p & p >> 1 & p >> 2 & p >> 3).count_ones() < 16 { skip = (2 * skip).clamp(1, 8); wait = skip; } else { skip = 0; }
         }
@@ -375,7 +401,7 @@ pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, text: &st
                 // A code point that starts in the stretch ends in it for the classes.
                 let over = (end..len).take_while(|&i| cont(i)).count();
                 let mut s = Compress { cps: &mut b.cps, starts: &mut b.starts[from..], n: 0 };
-                simd_cached(t, &b.buf[start..], end + over - start, &mut s, st, cache);
+                simd_cached(t, &buf[start..], end + over - start, &mut s, st, cache);
                 let n = s.n;
                 // One that ends in it and started before is the class before, not a class of it.
                 let (skip, mut prev) = if from == 0 { (0, SOT) } else if cont(start) { (1, b.cps[0]) } else {

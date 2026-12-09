@@ -132,7 +132,8 @@ fn after_zwj(q: &Plain, buf: &[u8], a: usize) -> bool {
     if !has(&q.pict, at(buf, a)) { return false; }
     let mut j = a - 3;
     loop {
-        // The padding before the text is no continuation byte, and no pictograph.
+        // Before the text is no pictograph, whatever the bytes there are.
+        if j <= 4 { return false; }
         let mut k = j - 1;
         while (buf[k] as i8) < -64 { k -= 1; }
         let cp = at(buf, k);

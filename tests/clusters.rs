@@ -6,9 +6,10 @@ use zwj::classify::Tables;
 use zwj::ucd::{props, table_bytes};
 use zwj::{Clusters, Segmenter};
 
-/// None, and a line on stderr, where the passes cannot run.
+/// None, and a line on stderr, where the passes cannot run. Every text
+/// that has a middle is passed where it lies: the copy is the old way.
 fn segmenter() -> Option<Segmenter> {
-    let s = Segmenter::new(Tables::from_bytes(&table_bytes(&props())));
+    let s = Segmenter::new(Tables::from_bytes(&table_bytes(&props()))).map(|s| s.copy_below(0));
     if s.is_none() { eprintln!("skipped: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); }
     s
 }
@@ -134,4 +135,31 @@ fn a_part_has_the_clusters_of_the_whole() {
         }
     }
     assert!(asked > 20_000);
+}
+
+/// A text is passed where it lies but for its ends: whatever stands at the
+/// ends, and wherever the middle is entered and left, the clusters are the
+/// ones of `unicode-segmentation`.
+#[test]
+fn a_text_passed_where_it_lies_has_its_clusters() {
+    let Some(s) = segmenter() else { return };
+    let ends = ["", "a", "ab", "abc", "abcd", "abcde", "\r", "\r\n", "\u{301}", "🇨", "🇨🇿", "🇨🇿🇩", "👩", "👩\u{200D}", "👩\u{301}\u{200D}", "\u{200D}", "क\u{94D}", "क\u{94D}\u{200D}", "\u{600}", "ᄀ", "가", "🚀", "é"];
+    let middles = ["word ", "🇨", "\u{301}", "🚀\u{200D}", "क\u{94D}", "한", "中", "a\u{301}🇨🇿"];
+    let mut n = 0;
+    for a in ends { for b in ends { for c in ends { for m in middles {
+        // Around a middle of a kind: the ends, doubled so that one stands where the pass enters or leaves.
+        for pad in [0, 61, 126] {
+            let text = format!("{a}{b}{}{c}{}{b}{c}{a}", m.repeat(400 / m.len()), "x".repeat(pad));
+            let c = s.clusters(&text);
+            assert!(c.offsets().eq(text.grapheme_indices(true).map(|g| g.0)), "{text:?}");
+            n += 1;
+        }
+    } } } }
+    assert!(n > 200_000);
+    // From a copy, as short texts are by default.
+    let copying = s.copy_below(usize::MAX);
+    for text in ["", "a", "e\u{301}🇨🇿!", &"क\u{94D}ष 👩\u{200D}🚀 ".repeat(40)] { check(&copying.clusters(text), text); }
+    let s = copying.copy_below(0);
+    // Nowhere to enter, nowhere to leave.
+    for text in ["\u{301}".repeat(400), "🇨".repeat(200), format!("abcd{}", "\u{200D}".repeat(300)), format!("{}abcd", "🇨".repeat(301))] { check(&s.clusters(&text), &text); }
 }

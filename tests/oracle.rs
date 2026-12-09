@@ -426,3 +426,46 @@ fn scout_takes_emoji() {
     assert_eq!(b.plain[0] & 0b11111, 0b10111, "{:b}", b.plain[0]);
     assert_eq!(leveled_starts(&k, &text), machine_starts(&k.p, &text));
 }
+
+/// The padding around the text is read, not trusted: with bytes of a text
+/// in it, the ends of the characters before and the starts of the ones
+/// after, the pass says what it says with zeros, but for the first byte,
+/// where the zeros stand for the start of the text. So a pass can run on a
+/// part of a text where it lies, with the text around it for padding.
+#[test]
+fn padding_is_read_not_trusted() {
+    let Some(k) = kernel() else { return };
+    let run = |text: &str, front: &[u8], back: &[u8]| {
+        let mut b = bufs(text);
+        let n = b.buf.len();
+        b.buf[..4].copy_from_slice(front);
+        for (i, x) in b.buf[n - 128..].iter_mut().enumerate() { *x = back[i % back.len()]; }
+        unsafe { zwj::pipeline::leveled(&k.t, &k.q, &k.pl, text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
+        let mut bits: Vec<u64> = b.bounds[..text.len().div_ceil(64)].to_vec();
+        if let Some(w) = bits.first_mut() { *w |= 1; }
+        bits
+    };
+    let fronts: [&[u8]; 8] = [b"abcd", b"abc\r", &[b'a', 0xE2, 0x80, 0x8D], &[0xF0, 0x9F, 0x87, 0xA8], &[b'a', b'a', 0xCC, 0x81], &[b'a', 0xE0, 0xA5, 0x8D], &[0xF0, 0x9F, 0x9A, 0x80], &[0x81, 0xE2, 0x80, 0x8D]];
+    let backs: [&[u8]; 8] = [b"abcd", b"\n", &[0xCC, 0x81], &[0xE2, 0x80, 0x8D, 0xF0, 0x9F, 0x9A, 0x80], &[0xF0, 0x9F, 0x87, 0xA8], &[0xE1, 0x85, 0xA1], &[0xE0, 0xA5, 0x8D, 0xE0, 0xA4, 0x95], &[0xF0, 0x9F, 0x8F, 0xBD]];
+    let parts = ["word ", "e\u{301}", "🇨🇿", "🇩", "👩🏽\u{200D}🚀", "👩\u{200D}", "क\u{94D}ष", "क\u{94D}", "한", "ᄀ", "\r", "\n", "\u{301}", "\u{200D}", "🚀", "中文", "\u{600}"];
+    let mut seed = 21u64;
+    let mut rnd = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+    let mut texts = Vec::new();
+    for _ in 0..1500 {
+        let (mut text, len) = (String::new(), [3, 60, 70, 200, 5000][rnd(5)]);
+        while text.len() < len { text.push_str(parts[rnd(parts.len())]); }
+        texts.push(text);
+    }
+    for e in fs::read_dir("corpus").into_iter().flatten() {
+        let one = fs::read_to_string(e.unwrap().path()).unwrap();
+        for _ in 0..60 {
+            let a = one.floor_char_boundary(rnd(one.len()));
+            texts.push(one[a..one.floor_char_boundary((a + rnd(9000)).min(one.len()))].to_string());
+        }
+    }
+    for text in &texts {
+        let clean = run(text, &[0; 4], &[0]);
+        for front in fronts { assert!(run(text, front, &[0]) == clean, "{front:x?} before {text:?}"); }
+        for back in backs { assert!(run(text, &[0; 4], back) == clean, "{back:x?} after {text:?}"); }
+    }
+}
