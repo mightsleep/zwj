@@ -7,8 +7,8 @@ use std::arch::x86_64::*;
 
 use crate::classify::*;
 use crate::deposit::deposit;
+use crate::masks::{self, Classes};
 use crate::rules::*;
-use crate::scan::{delay, scan_thru};
 
 /// Membership words: bit c set when class id c is in the mask.
 pub struct Words { w: [u64; 17] }
@@ -56,14 +56,15 @@ pub fn bufs(text: &str) -> Bufs {
 }
 
 pub fn pipeline(t: &Tables, q: &Pass2, text: &str, b: &mut Bufs, st: &mut Stats) -> usize {
-    unsafe {
+    let n = unsafe {
         let mut s = Compress { cps: &mut b.cps, starts: &mut b.starts, n: 0 };
         simd(t, &b.buf, text.len(), &mut s, st);
-        let n = s.n;
-        let mut fast = 0;
-        pass2b(q, &b.cps, n, &mut b.brk, &mut fast, &mut SOT.clone());
-    }
-    hakmem::dispatch!(|cpu| deposit(cpu, &b.brk, &b.starts, &mut b.bounds));
+        s.n
+    };
+    hakmem::dispatch!(|cpu| {
+        masks::breaks(cpu, &q.m, &b.cps, n, &mut b.brk, &mut 0, &mut SOT.clone());
+        deposit(cpu, &b.brk, &b.starts, &mut b.bounds)
+    });
     b.bounds.iter().map(|x| x.count_ones() as usize).sum()
 }
 
@@ -97,9 +98,9 @@ pub unsafe fn pass2_masks(w: &Words, cps: &[u8], n: usize, brk: &mut [u64]) {
 /// Pass 2, second shape: the pairwise rules GB3..GB9b as one table P[prev][cur]
 /// (byte prev*3 + cur/8, bit cur%8), seven masks for the three scans only, and
 /// a fast path when a word holds none of the scan classes and nothing carries in.
-pub struct Pass2 { p: [u8; 64], mul3: [u8; 64], spec: u64, w7: [u64; 7] }
+pub struct Pass2 { p: [u8; 64], mul3: [u8; 64], spec: u64, w7: [u64; 7], pub m: Classes }
 
-pub const SOT: u8 = 19;
+pub use crate::masks::SOT;
 
 pub fn pass2_tables(t: &Tables, w: &Words) -> Pass2 {
     let g: Vec<String> = t.names.iter().map(|l| l.split(' ').next().unwrap().to_string()).collect();
@@ -118,56 +119,11 @@ pub fn pass2_tables(t: &Tables, w: &Words) -> Pass2 {
     // Masks 5 ri, 13 pict, 3 ext, 4 zwj, 14 lnk, 16 iext, 15 cons of `words`.
     let w7 = [w.w[5], w.w[13], w.w[3], w.w[4], w.w[14], w.w[16], w.w[15]];
     let mul3 = core::array::from_fn(|i| if i < 22 { (3 * i) as u8 } else { 0 });
-    Pass2 { p, mul3, spec: w7.iter().fold(0, |a, x| a | x), w7 }
+    Pass2 { p, mul3, spec: w7.iter().fold(0, |a, x| a | x), w7, m: masks::classes(&t.names) }
 }
 
 #[derive(Default)]
 pub struct Carry2 { ri: bool, pict: bool, lnk: bool, emo: bool, riodd: bool, c_ri: bool, c_emo: bool, c_lnk: bool }
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg")]
-pub unsafe fn pass2b(q: &Pass2, cps: &[u8], n: usize, brk: &mut [u64], fast: &mut u64, prev: &mut u8) {
-    unsafe {
-        let pt = _mm512_loadu_si512(q.p.as_ptr() as *const _);
-        let mul3 = _mm512_loadu_si512(q.mul3.as_ptr() as *const _);
-        let offs = _mm512_set1_epi64(0x3830_2820_1810_0800);
-        let spec = _mm512_set1_epi64(q.spec as i64);
-        let rare = _mm512_set1_epi64((q.w7[0] | q.w7[1]) as i64);
-        let ws: [__m512i; 7] = core::array::from_fn(|i| _mm512_set1_epi64(q.w7[i] as i64));
-        let shift_idx = _mm512_loadu_si512(core::array::from_fn::<u8, 64, _>(|j| if j == 0 { 63 } else { 63 + j as u8 }).as_ptr() as *const _);
-        let mut prev_cls = _mm512_set1_epi8(*prev as i8);
-        let mut k = Carry2::default();
-        for i in 0..n.div_ceil(64) {
-            let valid = if n - 64 * i >= 64 { !0u64 } else { (1u64 << (n - 64 * i)) - 1 };
-            let cls = _mm512_maskz_loadu_epi8(valid, cps.as_ptr().add(64 * i) as *const _);
-            let prv = _mm512_permutex2var_epi8(prev_cls, shift_idx, cls);
-            let idx = _mm512_add_epi8(_mm512_permutexvar_epi8(prv, mul3), _mm512_and_si512(_mm512_srli_epi16(cls, 3), _mm512_set1_epi8(0x1F)));
-            let bytes = _mm512_permutexvar_epi8(idx, pt);
-            let ctrl = _mm512_ternarylogic_epi32(cls, _mm512_set1_epi8(7), offs, 0xEA);
-            let pnb = _mm512_bitshuffle_epi64_mask(bytes, ctrl);
-            prev_cls = cls;
-            let any = _mm512_mask_bitshuffle_epi64_mask(valid, spec, cls);
-            if any == 0 && !(k.ri | k.pict | k.lnk | k.emo | k.c_ri | k.c_emo | k.c_lnk) {
-                *fast += 1;
-                brk[i] = !pnb;
-                continue;
-            }
-            // No RI or Pict in the word and none carried in: only the conjunct scan is live.
-            if !(k.ri | k.pict | k.emo | k.c_ri | k.c_emo) && _mm512_mask_bitshuffle_epi64_mask(valid, rare, cls) == 0 {
-                let [lnk, iext, cons] = [4, 5, 6].map(|j| _mm512_mask_bitshuffle_epi64_mask(valid, ws[j], cls));
-                let lnk_land = scan_thru(delay(lnk, &mut k.lnk), iext, &mut k.c_lnk);
-                brk[i] = !(pnb | (lnk_land & cons));
-                continue;
-            }
-            let m: [u64; 7] = core::array::from_fn(|j| _mm512_mask_bitshuffle_epi64_mask(valid, ws[j], cls));
-            let [ri, pict, ext, zwj, lnk, iext, cons] = m;
-            let emo_z = scan_thru(delay(pict, &mut k.pict), ext, &mut k.c_emo) & zwj;
-            let lnk_land = scan_thru(delay(lnk, &mut k.lnk), iext, &mut k.c_lnk);
-            let nb = pnb | (lnk_land & cons) | (delay(emo_z, &mut k.emo) & pict) | second_of_pair(ri, &mut k.ri, &mut k.c_ri);
-            brk[i] = !nb;
-        }
-        if n > 0 { *prev = cps[n - 1]; }
-    }
-}
 
 /// One pass: each chunk of 64 bytes runs the formula on the code points that
 /// end in it (k of them, carries read at bit k - 1) and queues their break
@@ -348,7 +304,7 @@ pub unsafe fn segmented(t: &Tables, q: &Pass2, ascii_cls: &[u8; 128], text: &str
                 simd_cached(t, &b.buf[64 * c..], seg_len, &mut s, st, cache);
                 let n = s.n;
                 let mut fast = 0;
-                pass2b(q, &b.cps, n, &mut b.brk, &mut fast, &mut prev);
+                masks::breaks(cpu, &q.m, &b.cps, n, &mut b.brk, &mut fast, &mut prev);
                 deposit(cpu, &b.brk, &b.starts[c..end], &mut b.bounds[c..end]);
                 c = end;
             }

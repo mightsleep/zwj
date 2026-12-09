@@ -64,3 +64,37 @@ The kernel got smaller on the way: the stream "an odd run of regional
 indicators ends here" was computed, delayed and carried only to be
 intersected with the indicators again, which is the second of a pair
 and needs neither the delay nor its carry.
+
+## masks
+
+The pass is generic over the token now, `I::U8x64`, and has no
+intrinsic in it; it runs on every level, and the test runs it on each.
+Written on lanes it also changed shape. The table of pairs was read as
+`P[prev][cur]`, a byte picked by two classes and a bit picked out of it
+by `vpshufbitqmb`, eight instructions. But the pairwise rules are six
+rectangles, a set of classes before and a set after, so a class gets
+two bytes and two classes join where the bytes meet: two lookups, a
+delay of one lane and an AND. The seven scan classes are a third
+lookup, a byte of memberships. BITALG is not needed by the pass.
+
+- **`shuffle` pays for PSHUFB's contract.** A lane with its top bit
+  set becomes zero, which on 64 lanes is a `vpmovb2m` and a masked
+  `vpermb`. Three lookups a word made the pass 10 to 15 % slower than
+  the intrinsics (1.8 against 1.6 ns on Arabic, 2.8 against 2.5 on
+  Hindi) and the whole kernel 4 %. With a plain `vpermb` in a scratch
+  copy of hakmem the lanes cost nothing. The class ids are below 64 and
+  the caller knows it; there is no lookup that takes his word for it.
+- **Bit planes of a register come one at a time.** A byte of seven
+  memberships wants seven masks. `v.and(bit).cmp_eq(bit).to_bitmask()`
+  costs nothing that shows on AVX-512, but it is three calls to say
+  "bit 3 of every lane", and on a level without mask registers it is
+  three instructions.
+- **A compare returns lanes, and the pass wants bits.** Every compare
+  here is followed by `to_bitmask`. On AVX-512 the round trip through a
+  register does not show in the timing; the code says it twice.
+- **`load` takes exactly 64 bytes.** The last word of a text is short.
+  The buffers here are padded and the result is masked, which works and
+  is the caller's arithmetic every time.
+- **The delay again.** `left_before.concat_shift(left, 63)` is `delay`
+  of `scan`, a lane wide instead of a bit, with a register as its
+  carry. One name would do for both.

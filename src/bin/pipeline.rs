@@ -39,12 +39,12 @@ fn main() {
         let (t2m, _) = bench(reps, || { unsafe { pass2_masks(&w, &b.cps, n, &mut b.brk) }; 0 });
         eprintln!("{name}: pass2 masks only {:.1} ns / 64 cp", t2m * 1e9 / (reps * n / 64) as f64);
         let mut fast = 0;
-        unsafe { pass2b(&q, &b.cps, n, &mut b.brk, &mut fast, &mut SOT.clone()) };
+        hakmem::dispatch!(|cpu| zwj::masks::breaks(cpu, &q.m, &b.cps, n, &mut b.brk, &mut fast, &mut SOT.clone()));
         let mut chk = vec![0u64; b.brk.len()];
         unsafe { pass2(&w, &b.cps, n, &mut chk) };
         let words = n.div_ceil(64);
         let agree = (0..words).all(|i| { let v = if n - 64 * i >= 64 { !0 } else { (1u64 << (n - 64 * i)) - 1 }; (chk[i] ^ b.brk[i]) & v == 0 });
-        let (t2b, _) = bench(reps, || { unsafe { pass2b(&q, &b.cps, n, &mut b.brk, &mut fast, &mut SOT.clone()) }; 0 });
+        let (t2b, _) = bench(reps, || { hakmem::dispatch!(|cpu| zwj::masks::breaks(cpu, &q.m, &b.cps, n, &mut b.brk, &mut fast, &mut SOT.clone())); 0 });
         eprintln!("{name}: pass2b {:.1} ns / 64 cp, agrees with pass2: {agree}, fast words {:.0}%", t2b * 1e9 / (reps * n / 64) as f64, 100.0 * (fast as f64 / (reps + 1) as f64) / words as f64);
         let (t3, _) = bench(reps, || { hakmem::dispatch!(|cpu| zwj::deposit::deposit(cpu, &b.brk, &b.starts, &mut b.bounds)); 0 });
         eprintln!("{name}: ns per 64 cp: pass1 {:.1}  pass2 {:.1}  pass3 {:.1}  (cps {n})", tc * 1e9 / (reps * n / 64) as f64, t2 * 1e9 / (reps * n / 64) as f64, t3 * 1e9 / (reps * n / 64) as f64);
