@@ -39,9 +39,10 @@ use hakmem::Bits;
 /// three-byte code point, which of the eight mixed blocks it can be in; in
 /// the last, where it is plain there, and in `in_last_marks` a mark. `han`:
 /// planes 2 and 3 are plain, all of them. `marks`: per class id, the marks
-/// and the linkers that are marks. `e0_props`: a byte a code point of
-/// U+0800..0FFF, the bits `PLAIN` to `CHAIN`: all the rules can ask of it
-/// in a text with no ZWJ, regional indicator, Prepend or Jamo. `emoji`: by
+/// and the linkers, those that are marks and those that are not.
+/// `e0_props`: a byte a code point of U+0800..0FFF, the bits `PLAIN` to
+/// `CHAIN`: all the rules can ask of it in a text with no ZWJ, regional
+/// indicator, Prepend or Jamo. `emoji`: by
 /// the low six bits of each of four bytes, which of `BOXES` the code point
 /// that starts there can be in. `sure`: the pictographs of U+2000..2FFF
 /// and of U+1F000..1FFFF, where an emoji has them. Each is 64 blocks with
@@ -217,9 +218,10 @@ pub fn plain(t: &Tables) -> Plain {
             p.in_last_marks[i] |= ((marked[b] >> i & 1) as u8) << g;
         }
     }
-    // What a stretch is not entered after: a scan runs through these.
-    let gcb = |k: usize| t.names[k].split(' ').next().unwrap();
-    p.marks = (0..marks.len()).map(|k| marks[k] || t.names[k] == "Extend 0 Linker" || matches!(gcb(k), "ZWJ" | "Regional_Indicator")).collect();
+    // What a stretch is not entered after: a scan runs through these. A linker is one whatever
+    // else it is: three of them are letters and no marks.
+    let (gcb, incb) = (|k: usize| t.names[k].split(' ').next().unwrap(), |k: usize| t.names[k].split(' ').nth(2).unwrap());
+    p.marks = (0..marks.len()).map(|k| marks[k] || incb(k) == "Linker" || matches!(gcb(k), "ZWJ" | "Regional_Indicator")).collect();
     // By class id, as above: a name is not read a code point.
     let class = |f: &dyn Fn(usize) -> bool| -> Vec<bool> { (0..t.names.len()).map(f).collect() };
     let (pict, ext, zwj, flag) = (class(&|k| t.names[k].split(' ').nth(1) == Some("1")), class(&|k| gcb(k) == "Extend"), class(&|k| gcb(k) == "ZWJ"), class(&|k| gcb(k) == "Regional_Indicator"));

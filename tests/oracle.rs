@@ -266,6 +266,23 @@ fn stretch_after_a_mark_keeps_the_scan() {
     }
 }
 
+/// A stretch is entered after no linker, a mark or not: three linkers are
+/// letters (U+1CF5, U+1CF6, U+11A3A), and a stretch that steps back over
+/// chunks of flags to start after one would lose the conjunct it opens.
+#[test]
+fn stretch_after_a_linker_that_is_no_mark_keeps_the_scan() {
+    let Some(k) = kernel() else { return };
+    let flags = "\u{1F1E8}\u{1F1FF}".repeat(60);
+    for linker in ["\u{11A3A}", "\u{1CF5}", "\u{1CF6}", "\u{94D}"] {
+        for between in ["", "\u{200D}"] {
+            for pad in 0..130 {
+                let text = format!("{}{linker}{between}\u{915}{flags}\u{600}{}", "x".repeat(300 + pad), "y".repeat(300));
+                assert_eq!(leveled_starts(&k, &text), three_passes(&k, &text), "{linker:?} {between:?} pad {pad}");
+            }
+        }
+    }
+}
+
 /// The scout over words of chunks in one call is the scout called a word at a
 /// time: a conjunct open over the end of a word is handed on, into a chunk of
 /// its script and into one of two.
