@@ -87,10 +87,10 @@ pub fn breaks<I: Isa>(cpu: I, q: &Classes, cps: &[u8], n: usize, brk: &mut [u64]
         let valid = if n - 64 * i >= 64 { !0u64 } else { (1u64 << (n - 64 * i)) - 1 };
         let cls = I::U8x64::load(cpu, &cps[64 * i..64 * i + 64]);
         // Two classes join where the rules of the left meet the rules of the right.
-        let left = before.shuffle(cls);
-        let pnb = !left_before.concat_shift(left, 63).and(after.shuffle(cls)).cmp_eq(zero).to_bitmask();
+        let left = before.permute(cls);
+        let pnb = !left_before.concat_shift(left, 63).and(after.permute(cls)).cmp_eq(zero).to_bitmask();
         left_before = left;
-        let s = sets.shuffle(cls);
+        let s = sets.permute(cls);
         let any = !s.cmp_eq(zero).to_bitmask() & valid;
         if any == 0 && !k.any() {
             *fast += 1;

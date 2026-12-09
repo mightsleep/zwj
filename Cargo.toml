@@ -15,7 +15,7 @@ fast-grapheme-segmenter = "0.1.1"
 finl_unicode = "1.5.0"
 icu_segmenter = "2.3.0"
 bstr = "1.13.1"
-hakmem = { version = "0.3", path = "../hakmem", default-features = false }
+hakmem = { version = "0.4", path = "../hakmem", default-features = false }
 
 # The oracle runs a few hundred megabytes through the scalar machine.
 [profile.test]
