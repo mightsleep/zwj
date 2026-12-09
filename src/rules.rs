@@ -1,5 +1,5 @@
-//! The grapheme break formula over words of 64 code points, shared by the
-//! `zwj` checks and the AVX-512 pipeline.
+//! The grapheme break formula over words of 64 code points:
+//! the second pass, and the only one that knows the rules.
 
 /// Class masks of one word of 64 code points, bit i = code point i.
 #[derive(Default, Clone, Copy)]

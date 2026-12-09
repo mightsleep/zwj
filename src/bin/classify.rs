@@ -7,9 +7,7 @@
 use std::time::Instant;
 use std::{env, fs, hint::black_box};
 
-#[path = "../classify_core.rs"]
-mod cc;
-use cc::*;
+use zwj::classify::*;
 
 fn main() {
     let t = load();

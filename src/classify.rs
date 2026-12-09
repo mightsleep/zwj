@@ -1,12 +1,14 @@
-//! Grapheme property classes from UTF-8 bytes without decoding, shared by the
-//! `classify` and `pipeline` prototypes.
+//! Grapheme property classes from UTF-8 bytes without decoding, the first pass.
 use std::arch::x86_64::*;
 use std::fs;
 
 pub struct Tables { pub block_row: Vec<u8>, pub rows: Vec<[u8; 64]>, pub bitmap: [u8; 128], pub names: Vec<String>, m7: [u8; 256], tr: [u8; 64] }
 
-pub fn load() -> Tables {
-    let b = fs::read("ucd/tables.bin").expect("run `zwj tables` first");
+pub fn load() -> Tables { Tables::from_bytes(&fs::read("ucd/tables.bin").expect("run `zwj tables` first")) }
+
+impl Tables {
+/// From the layout `ucd::table_bytes` writes.
+pub fn from_bytes(b: &[u8]) -> Tables {
     let n = 0x110000 / 64;
     let block_row = b[..n].to_vec();
     let nr = b[n] as usize;
@@ -19,6 +21,7 @@ pub fn load() -> Tables {
     for (i, x) in m7.iter_mut().enumerate().skip(0x30) { *x = ((i - 0x30) % 7) as u8; }
     let tr = core::array::from_fn(|k| ((28 - (8 * (k % 7)) % 28) % 28) as u8);
     Tables { block_row, rows, bitmap, names, m7, tr }
+}
 }
 
 pub fn scalar(t: &Tables, text: &str, out: &mut [u8]) {
