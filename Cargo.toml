@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 # The prototype's incumbents and oracles. They become dev-dependencies
 # once there is a library to depend on them from its benches.
 [dependencies]
-xutf = "1.6.0"
+xutf = "2.4.1"
 unicode-segmentation = "1.13.3"
 fast-grapheme-segmenter = "0.1.1"
 finl_unicode = "1.5.0"

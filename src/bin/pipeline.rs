@@ -1,6 +1,12 @@
 //! Times the pipeline of `zwj::pipeline` pass by pass, checks it against the
 //! scalar reference and `unicode-segmentation`, and with `LIBS=1` compares
 //! it with every Rust segmenter at hand.
+//!
+//! A text passed over and over is a text the branch predictor knows by
+//! heart, and the numbers of such a run are of a machine that has read the
+//! text before: up to twice what it does on one it has not. So next to
+//! each there is a line for a new text, the pieces of the corpus in an
+//! order they were never in, 16 MiB of it. That one is the number to quote.
 use std::time::Instant;
 use std::{env, fs, hint::black_box};
 use unicode_segmentation::UnicodeSegmentation;
@@ -12,6 +18,28 @@ fn bench(reps: usize, mut f: impl FnMut() -> usize) -> (f64, usize) {
     let t0 = Instant::now();
     for _ in 0..reps { r = black_box(f()); }
     (t0.elapsed().as_secs_f64(), r)
+}
+
+/// A text of the corpus's kind that no predictor has seen: its lines, the
+/// long ones cut, in a new order for every copy, to 16 MiB.
+fn new_text(text: &str) -> String {
+    let mut pieces = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let mut rest = line;
+        while rest.len() > 400 { let (a, b) = rest.split_at(rest.ceil_char_boundary(200)); pieces.push(a); rest = b; }
+        pieces.push(rest);
+    }
+    let (mut out, mut seed) = (String::with_capacity((16 << 20) + text.len()), 0x9E3779B97F4A7C15u64);
+    while out.len() < 16 << 20 {
+        for i in (1..pieces.len()).rev() { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; pieces.swap(i, seed as usize % (i + 1)); }
+        pieces.iter().for_each(|p| out.push_str(p));
+    }
+    out
+}
+
+/// The best of five runs, in GB/s.
+fn best(len: usize, mut f: impl FnMut()) -> f64 {
+    (0..5).map(|_| { let t0 = Instant::now(); f(); len as f64 / 1e9 / t0.elapsed().as_secs_f64() }).fold(0.0, f64::max)
 }
 
 fn main() {
@@ -71,6 +99,17 @@ fn main() {
         let (tsc, _) = bench(reps, || { unsafe { zwj::scout::scout(&pl, black_box(&b.buf), len, 0, len.div_ceil(64), &mut b.bounds, &mut b.plain) }; 0 });
         let done = b.plain[..len.div_ceil(64).div_ceil(64)].iter().map(|x| x.count_ones() as usize).sum::<usize>();
         println!("{name:>6}: leveled {:.2} GB/s, same bounds: {same_l}, clusters {nl}, stretches {lsegs}, plain chunks {:.0}%, scout alone {:.1} GB/s", (len * reps) as f64 / 1e9 / tl, 100.0 * done as f64 / len.div_ceil(64) as f64, (len * reps) as f64 / 1e9 / tsc);
+        {
+            let new = new_text(&text);
+            let n = new.len();
+            let mut nb = bufs(&new);
+            let lv = best(n, || { black_box(unsafe { leveled(&t, &q, &pl, black_box(&new), &mut nb, &mut st, &mut cache, &mut 0) }); });
+            // Before the scout runs alone: it leaves bits a pass after it would add to.
+            let same = unsafe { leveled(&t, &q, &pl, &new, &mut nb, &mut st, &mut cache, &mut 0) } == new.graphemes(true).count();
+            let sc = best(n, || unsafe { zwj::scout::scout(&pl, black_box(&nb.buf), n, 0, n.div_ceil(64), &mut nb.bounds, &mut nb.plain) });
+            let xu = best(n, || { black_box(xutf::graphemes_str(black_box(&new)).count()); });
+            println!("{name:>6}: on a new text: leveled {lv:.2} GB/s, scout alone {sc:.1} GB/s, xutf {xu:.2} GB/s, {:.1}x; clusters as unicode-segmentation: {same}", lv / xu);
+        }
         let (tx, nx) = bench(reps, || xutf::graphemes_str(black_box(&text)).count());
         let (tu, nu) = bench(reps, || black_box(&text).graphemes(true).count());
         let gb = (len * reps) as f64 / 1e9;
