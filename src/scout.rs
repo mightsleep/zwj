@@ -446,6 +446,9 @@ unsafe fn word(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, bounds
         // key no chunk has, to begin with.
         let (mut row_lo, mut row_hi, mut held) = (_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_set1_epi8(-1));
         let e0c = _mm512_set1_epi8(0xE0u8 as i8);
+        // The chunks the branch on three-byte leads remembers: this one and two before.
+        const RECENT: u64 = 0x07;
+        let mut three = 0u64;
         for w in from / 64..to.div_ceil(64) {
             let base = 64 * w;
             let n = (base + 64).min(to) - base;
@@ -486,10 +489,19 @@ unsafe fn word(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, bounds
                 let all = hi & !k0;
                 let leads = all & !_mm512_mask_bitshuffle_epi64_mask(all, lead, v0);
                 let mut ok = true;
-                if leads != 0 {
+                // Whether a chunk has a lead of three bytes to look up is what a text does
+                // not tell in advance: in Chinese two chunks of three have one, a mark of
+                // punctuation among the ideographs, and a branch on it is wrong every third
+                // time, at fifty cycles a time, the chunks begun behind it thrown away. So
+                // the branch is on this chunk and the two before it, a bit a chunk: the
+                // same for chunks on end, and a lookup with no lead to ask of finds none.
+                // A chunk with no lead to look up, after three with no such lead of three
+                // bytes, is done here, and what is remembered stays as it was: nothing.
+                // A script where such a lead is rare pays a lookup or two after each.
+                if leads | three != 0 {
                     // Every lead E0: a chunk that may be of one script.
                     let e0 = _mm512_cmpeq_epi8_mask(v0, e0c);
-                    if all & !e0 == 0 { plain[w] |= 1 << (c % 64); break 'chunk false; }
+                    if (leads != 0) & (all & !e0 == 0) { plain[w] |= 1 << (c % 64); break 'chunk false; }
                     // What follows a lead is read past it.
                     let (p, v1) = (4 + 64 * c, ld(5 + 64 * c));
                     let three_up = _mm512_cmpge_epu8_mask(v0, e0c);
@@ -514,16 +526,12 @@ unsafe fn word(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, bounds
                 };
                 // E0 has no plain block: its code points go to the marks below.
                 let l3 = l3 & !e0;
-                if l3 != 0 {
+                three = three << 1 & RECENT | (l3 != 0) as u64;
+                if three != 0 {
                     good |= block(v0, v1, &q.bmp, l3);
-                    let left = l3 & !good;
-                    if left != 0 {
-                        // Mixed blocks: a bit a block in each lookup, and the three agree
-                        // on the block the code point is in, where it is plain there.
-                        let v2 = ld(p + 2);
-                        let any = _mm512_ternarylogic_epi32(_mm512_permutexvar_epi8(v0, in_lead), _mm512_permutexvar_epi8(v1, in_second), _mm512_permutexvar_epi8(v2, in_last), 0x80);
-                        good |= _mm512_mask_test_epi8_mask(left, any, any);
-                    }
+                    let v2 = ld(p + 2);
+                    let any = _mm512_ternarylogic_epi32(_mm512_permutexvar_epi8(v0, in_lead), _mm512_permutexvar_epi8(v1, in_second), _mm512_permutexvar_epi8(v2, in_last), 0x80);
+                    good |= _mm512_mask_test_epi8_mask(l3, any, any);
                 }
                 if l4 != 0 {
                     // Four under F0: plane 1 by its blocks, a second byte of 90..9F and the
