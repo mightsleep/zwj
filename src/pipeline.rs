@@ -8,6 +8,7 @@ use std::arch::x86_64::*;
 use crate::classify::*;
 use crate::deposit::deposit;
 use crate::rules::*;
+use crate::scan::{delay, scan_thru};
 
 /// Membership words: bit c set when class id c is in the mask.
 pub struct Words { w: [u64; 17] }
@@ -145,36 +146,23 @@ pub unsafe fn pass2b(q: &Pass2, cps: &[u8], n: usize, brk: &mut [u64], fast: &mu
             let pnb = _mm512_bitshuffle_epi64_mask(bytes, ctrl);
             prev_cls = cls;
             let any = _mm512_mask_bitshuffle_epi64_mask(valid, spec, cls);
-            if any == 0 && !(k.ri | k.pict | k.lnk | k.emo | k.riodd | k.c_ri | k.c_emo | k.c_lnk) {
+            if any == 0 && !(k.ri | k.pict | k.lnk | k.emo | k.c_ri | k.c_emo | k.c_lnk) {
                 *fast += 1;
                 brk[i] = !pnb;
                 continue;
             }
             // No RI or Pict in the word and none carried in: only the conjunct scan is live.
-            if !(k.ri | k.pict | k.emo | k.riodd | k.c_ri | k.c_emo) && _mm512_mask_bitshuffle_epi64_mask(valid, rare, cls) == 0 {
+            if !(k.ri | k.pict | k.emo | k.c_ri | k.c_emo) && _mm512_mask_bitshuffle_epi64_mask(valid, rare, cls) == 0 {
                 let [lnk, iext, cons] = [4, 5, 6].map(|j| _mm512_mask_bitshuffle_epi64_mask(valid, ws[j], cls));
-                let adv = (lnk << 1) | k.lnk as u64;
-                let (s1, o1) = (adv & iext).overflowing_add(iext);
-                let (s2, o2) = s1.overflowing_add(k.c_lnk as u64);
-                k.c_lnk = o1 | o2;
-                let lnk_land = (s2 & !iext) | (adv & !iext);
-                k.lnk = lnk >> 63 == 1;
+                let lnk_land = scan_thru(delay(lnk, &mut k.lnk), iext, &mut k.c_lnk);
                 brk[i] = !(pnb | (lnk_land & cons));
                 continue;
             }
             let m: [u64; 7] = core::array::from_fn(|j| _mm512_mask_bitshuffle_epi64_mask(valid, ws[j], cls));
             let [ri, pict, ext, zwj, lnk, iext, cons] = m;
-            let ri_start = ri & !((ri << 1) | k.ri as u64);
-            let mut c = k.c_ri;
-            let fill_even = ri & !{ let (s1, o1) = ri.overflowing_add(ri_start & EVEN); let (s2, o2) = s1.overflowing_add(c as u64); c = o1 | o2; s2 };
-            k.c_ri = c;
-            let ri_odd = ri & !(fill_even ^ EVEN);
-            let scan = |adv: u64, run: u64, cin: &mut bool| { let (s1, o1) = (adv & run).overflowing_add(run); let (s2, o2) = s1.overflowing_add(*cin as u64); *cin = o1 | o2; (s2 & !run) | (adv & !run) };
-            let emo_land = scan((pict << 1) | k.pict as u64, ext, &mut k.c_emo);
-            let emo_z = emo_land & zwj;
-            let lnk_land = scan((lnk << 1) | k.lnk as u64, iext, &mut k.c_lnk);
-            let nb = pnb | (lnk_land & cons) | (((emo_z << 1) | k.emo as u64) & pict) | (((ri_odd << 1) | k.riodd as u64) & ri);
-            k.ri = ri >> 63 == 1; k.pict = pict >> 63 == 1; k.lnk = lnk >> 63 == 1; k.emo = emo_z >> 63 == 1; k.riodd = ri_odd >> 63 == 1;
+            let emo_z = scan_thru(delay(pict, &mut k.pict), ext, &mut k.c_emo) & zwj;
+            let lnk_land = scan_thru(delay(lnk, &mut k.lnk), iext, &mut k.c_lnk);
+            let nb = pnb | (lnk_land & cons) | (delay(emo_z, &mut k.emo) & pict) | second_of_pair(ri, &mut k.ri, &mut k.c_ri);
             brk[i] = !nb;
         }
         if n > 0 { *prev = cps[n - 1]; }

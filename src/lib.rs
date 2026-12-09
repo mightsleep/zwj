@@ -5,4 +5,5 @@ pub mod classify;
 pub mod deposit;
 pub mod pipeline;
 pub mod rules;
+pub mod scan;
 pub mod ucd;
