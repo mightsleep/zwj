@@ -1,7 +1,7 @@
 //! The grapheme break formula over words of 64 code points:
 //! the second pass, and the only one that knows the rules.
 
-use crate::scan::{delay, runs_from, scan_thru};
+use hakmem::Bits;
 
 /// Class masks of one word of 64 code points, bit i = code point i.
 #[derive(Default, Clone, Copy)]
@@ -23,27 +23,27 @@ pub const EVEN: u64 = 0x5555_5555_5555_5555;
 /// begin on even positions are one addition.
 #[inline(always)]
 pub fn second_of_pair(ri: u64, last: &mut bool, carry: &mut bool) -> u64 {
-    let first = ri & !delay(ri, last);
-    ri & (runs_from(ri, first & EVEN, carry) ^ EVEN)
+    let first = ri & !ri.delay(last);
+    ri & (ri.runs_from(first & EVEN, carry) ^ EVEN)
 }
 
 /// Break-before mask of one word. Three additions, the rest is bitwise.
 pub fn breaks(m: &Masks, k: &mut Carry, first: bool) -> u64 {
     let ctl_any = m.cr | m.lf | m.ctl;
     // GB11: after Pict Extend*, the first non-Extend must be ZWJ.
-    let emo_z = scan_thru(delay(m.pict, &mut k.pict), m.ext, &mut k.c_emo) & m.zwj;
+    let emo_z = m.pict.delay(&mut k.pict).scan_thru(m.ext, &mut k.c_emo) & m.zwj;
     // GB9c: after Linker InCB-Extend*, a Consonant joins.
-    let lnk_land = scan_thru(delay(m.lnk, &mut k.lnk), m.iext, &mut k.c_lnk);
+    let lnk_land = m.lnk.delay(&mut k.lnk).scan_thru(m.iext, &mut k.c_lnk);
 
-    let join = (delay(m.l, &mut k.l) & (m.l | m.v | m.lv | m.lvt))
-        | (delay(m.lv | m.v, &mut k.lvv) & (m.v | m.t))
-        | (delay(m.lvt | m.t, &mut k.lvtt) & m.t)
+    let join = (m.l.delay(&mut k.l) & (m.l | m.v | m.lv | m.lvt))
+        | ((m.lv | m.v).delay(&mut k.lvv) & (m.v | m.t))
+        | ((m.lvt | m.t).delay(&mut k.lvtt) & m.t)
         | m.ext | m.zwj | m.sm
-        | delay(m.pre, &mut k.pre)
+        | m.pre.delay(&mut k.pre)
         | (lnk_land & m.cons)
-        | (delay(emo_z, &mut k.emo) & m.pict)
+        | (emo_z.delay(&mut k.emo) & m.pict)
         | second_of_pair(m.ri, &mut k.ri, &mut k.c_ri);
-    let nobreak = (delay(m.cr, &mut k.cr) & m.lf) | (!delay(ctl_any, &mut k.ctl) & !ctl_any & join);
+    let nobreak = (m.cr.delay(&mut k.cr) & m.lf) | (!ctl_any.delay(&mut k.ctl) & !ctl_any & join);
     let b = !nobreak;
     if first { b | 1 } else { b }
 }
@@ -51,7 +51,6 @@ pub fn breaks(m: &Masks, k: &mut Carry, first: bool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hakmem::Bits;
 
     /// simdjson's escaped characters are the same scan: the position after
     /// a run of backslashes of odd length follows a first of a pair.
@@ -64,9 +63,8 @@ mod tests {
             // Long runs now and then, so that they cross words.
             let run = match i % 5 { 0 => rnd() | rnd() | rnd(), 1 => !0, _ => rnd() & rnd() };
             let first = run & !second_of_pair(run, &mut last, &mut carry);
-            let (escaped, o) = run.find_escaped(odd);
-            odd = o;
-            assert_eq!(delay(first, &mut first_last) & !run, escaped, "word {i}");
+            let escaped = run.find_escaped(&mut odd);
+            assert_eq!(first.delay(&mut first_last) & !run, escaped, "word {i}");
         }
     }
 }

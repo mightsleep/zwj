@@ -1,6 +1,6 @@
 //! The second pass on byte lanes: a word of 64 classes in, the breaks
 //! before them out. Three lookups of the class, one of them read a lane
-//! late, and the scans of `scan` where a word needs them.
+//! late, and the scans of `hakmem::Bits` where a word needs them.
 //!
 //! The pairwise rules (GB3 to GB9b) are a table of prev by cur, and the
 //! table is six rectangles: a rule is a set of classes before and a set
@@ -13,7 +13,7 @@ use hakmem::Lanes;
 use hakmem::isa::Isa;
 
 use crate::rules::second_of_pair;
-use crate::scan::{delay, scan_thru};
+use hakmem::Bits;
 
 /// The class before the first code point of a text.
 pub const SOT: u8 = 19;
@@ -100,14 +100,14 @@ pub fn breaks<I: Isa>(cpu: I, q: &Classes, cps: &[u8], n: usize, brk: &mut [u64]
         let set = |bits: u8| plane(s, bits) & valid;
         // No RI or Pict in the word and none carried in: only the conjunct scan is live.
         if !(k.ri | k.pict | k.emo | k.c_ri | k.c_emo) && plane_any(s, RI | PICT) & valid == 0 {
-            let lnk_land = scan_thru(delay(set(LNK), &mut k.lnk), set(IEXT), &mut k.c_lnk);
+            let lnk_land = set(LNK).delay(&mut k.lnk).scan_thru(set(IEXT), &mut k.c_lnk);
             *out = !(pnb | (lnk_land & set(CONS)));
             continue;
         }
         let (ri, pict, ext) = (set(RI), set(PICT), set(EXT));
-        let emo_z = scan_thru(delay(pict, &mut k.pict), ext, &mut k.c_emo) & set(ZWJ);
-        let lnk_land = scan_thru(delay(set(LNK), &mut k.lnk), set(IEXT), &mut k.c_lnk);
-        *out = !(pnb | (lnk_land & set(CONS)) | (delay(emo_z, &mut k.emo) & pict) | second_of_pair(ri, &mut k.ri, &mut k.c_ri));
+        let emo_z = pict.delay(&mut k.pict).scan_thru(ext, &mut k.c_emo) & set(ZWJ);
+        let lnk_land = set(LNK).delay(&mut k.lnk).scan_thru(set(IEXT), &mut k.c_lnk);
+        *out = !(pnb | (lnk_land & set(CONS)) | (emo_z.delay(&mut k.emo) & pict) | second_of_pair(ri, &mut k.ri, &mut k.c_ri));
     }
     if n > 0 { *prev = cps[n - 1]; }
 }
