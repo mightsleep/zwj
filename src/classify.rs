@@ -183,8 +183,10 @@ pub unsafe fn simd_cached<S: Sink>(t: &Tables, buf: &[u8], len: usize, sink: &mu
                         todo &= !kana;
                     }
                 }
-                // Early exit at the first slot that leaves nothing to do; a hit in slot s > 0
-                // swaps it with s - 1 (transpose rule), so hot rows drift to the front.
+                // Early exit at the first slot that leaves nothing to do; a hit in a slot whose
+                // neighbour before it had none swaps the two, so hot rows drift to the front.
+                // Two rows a chunk needs both stay where they are: swapped on every hit they
+                // would change places chunk by chunk, ten registers through memory each time.
                 // Level 1 (3-byte code points in all-Other BMP blocks) runs after the first
                 // L1_AT slots and only on what they left: a script the cache holds skips it.
                 // Lead bytes from 0xE3 up (kana, CJK) mean the bitmap goes first.
@@ -201,6 +203,7 @@ pub unsafe fn simd_cached<S: Sink>(t: &Tables, buf: &[u8], len: usize, sink: &mu
                     } else { st.uniform += 1; }
                 }
                 let mut iters = 0usize;
+                let mut hit_before = true;
                 for s in 0..=SLOTS {
                     if todo == 0 { break; }
                     if s == l1_at && is3 & todo != 0 {
@@ -233,7 +236,8 @@ pub unsafe fn simd_cached<S: Sink>(t: &Tables, buf: &[u8], len: usize, sink: &mu
                     };
                     cls = if WIDE { _mm512_mask_mov_epi8(cls, m, _mm512_permutex2var_epi8(rows[s], idx, rows_hi[s])) } else { _mm512_mask_permutexvar_epi8(cls, m, v0, rows[s]) };
                     todo &= !m;
-                    if m != 0 && s > 0 { keys.swap(s, s - 1); rows.swap(s, s - 1); rows_hi.swap(s, s - 1); }
+                    if m != 0 && !hit_before { keys.swap(s, s - 1); rows.swap(s, s - 1); rows_hi.swap(s, s - 1); }
+                    hit_before = m != 0;
                 }
                 if COUNT { st.slot_iters += iters as u64; st.hist[iters.min(9)] += 1; }
                 // Misses: fetch the block of the lowest lane, then sweep that slot.
