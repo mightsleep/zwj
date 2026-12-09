@@ -347,28 +347,34 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                 let mut gone = 0;
                 let open = opened >> i & 1 != 0;
                 if link != 0 || open {
-                    // GB9c on bytes: from a linker to the lead after it, through the
-                    // bytes of the linkers and marks that keep a conjunct open, onto a
-                    // consonant. A lead after a run of continuation bytes is one carry.
-                    let chain = has(CHAIN);
-                    let (next, over) = (link << 1).overflowing_add(k0);
-                    let from_link = next & !k0 | if open { !k0 & (!k0).wrapping_neg() } else { 0 };
-                    let run = ((chain << 1).wrapping_add(k0) & !k0).wrapping_sub(chain);
-                    let (to, through) = from_link.overflowing_add(run);
-                    gone = to & !run & has(CONS);
+                    // GB9c on bytes: from a linker through the bytes of the linkers and
+                    // marks that keep a conjunct open, onto a consonant. What is not ASCII
+                    // here is of three bytes, the bytes of a code point seven times its
+                    // lead; a linker is one of the run, and one carry from its lead goes
+                    // through it all.
+                    // Both sums, with a conjunct open into the chunk and without: what a chunk
+                    // hands the next then waits for what it was handed in one `and`, not in a sum.
+                    let run = has(CHAIN).wrapping_mul(7);
+                    let (to, through) = link.overflowing_add(run);
+                    let (to_open, through_open) = (link | !k0 & (!k0).wrapping_neg()).overflowing_add(run);
+                    gone = (if open { to_open } else { to }) & !run & has(CONS);
                     // Open into the next chunk: its bit, or past the word the bit handed on.
-                    let out = ((over || through || link >> 63 != 0) as u64) << i;
+                    let out = (through as u64 | opened >> i & through_open as u64) << i;
                     opened |= out << 1;
                     open_in |= out >> 63;
                 }
                 let ctl = _mm512_cmplt_epu8_mask(v0, _mm512_set1_epi8(0x20)) | _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0x7F));
-                // The byte before the text is a control; one of two bytes may end before the chunk or in it.
-                let ctl2 = |i: usize| (0xC2..0xE0).contains(&buf[i]) && {
-                    let cp = (buf[i] as usize & 31) << 6 | (buf[i + 1] as usize & 63);
-                    q.two_ctl[cp >> 3] >> (cp & 7) & 1 == 1
-                };
-                let before = buf[p - 1];
-                let after = ctl << 1 | (before < 0x20 || before == 0x7F || ctl2(p - 2)) as u64 | (ctl2(p - 1) as u64) << 1;
+                // The byte before the text is a control. One of two bytes is not in such a
+                // chunk: it may end before the chunk or in it, and seldom is there one.
+                let (before, far) = (buf[p - 1], buf[p - 2]);
+                let mut after = ctl << 1 | (before < 0x20 || before == 0x7F) as u64;
+                if before & 0xE0 == 0xC0 || far & 0xE0 == 0xC0 {
+                    let ctl2 = |i: usize| (0xC2..0xE0).contains(&buf[i]) && {
+                        let cp = (buf[i] as usize & 31) << 6 | (buf[i + 1] as usize & 63);
+                        q.two_ctl[cp >> 3] >> (cp & 7) & 1 == 1
+                    };
+                    after |= ctl2(p - 2) as u64 | (ctl2(p - 1) as u64) << 1;
+                }
                 bounds[c] = starts & !(join & !after) & !gone;
                 done |= 1 << i;
             }
