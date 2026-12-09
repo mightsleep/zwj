@@ -173,24 +173,33 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
         let lead = _mm512_set1_epi64(q.lead as i64);
         let (in_lead, in_second, in_last) = (tab(&q.in_lead, 0), tab(&q.in_second, 0), tab(&q.in_last, 0));
         let mut cr_in = (buf[3 + 64 * from] == b'\r') as u64;
-        // The chunk a conjunct is open into, at its first code point: the one state a
-        // chunk hands the next, and only a chunk with a linker in it does.
-        let mut open_at = if from > 0 && open_before(q, text, 4 + 64 * from) { from } else { usize::MAX };
+        // Whether a conjunct is open into a chunk, at its first code point, is the one
+        // state a chunk hands the next, and only a chunk with a linker in it does: a bit
+        // a chunk in a word, and here the bit handed to the word that comes.
+        // What the second loop of a word hands the second loop of the next waits in memory,
+        // read and written as volatile: the first loop has no register to carry it in, and
+        // the allocator would take one from it all the same.
+        debug_assert!(from % 64 == 0);
+        let mut kept = [(from > 0 && open_before(q, text, 4 + 64 * from)) as u64, 0xFF];
+        let kept = kept.as_mut_ptr();
         // The row of the script the last such chunk was in: `held` is its key.
-        let (mut held, mut row_lo, mut row_hi) = (0xFFu8, _mm512_setzero_si512(), _mm512_setzero_si512());
+        let (mut row_lo, mut row_hi) = (_mm512_setzero_si512(), _mm512_setzero_si512());
         let e0c = _mm512_set1_epi8(0xE0u8 as i8);
         for w in from / 64..to.div_ceil(64) {
-            let (base, end) = (64 * w, (64 * w + 64).min(to));
+            let base = 64 * w;
+            let n = (base + 64).min(to) - base;
             // Two loops over a word of chunks, and each has the registers to itself: a
             // chunk whose every lead is E0 waits for the second. The bits of a word are
             // kept in a register: a bit or-ed into memory a chunk makes every chunk wait
             // for the store of the one before.
             // Which chunks wait is kept in memory, where the word will be: the first loop
             // has no register for it, and only a chunk that waits pays for the store.
-            let mut acc = 0u64;
+            // The bits of the chunks come in at the top of `acc`, and the one bit it starts
+            // with counts them: when it falls out at the bottom the word is done.
+            let mut acc = 1u64 << (n - 1);
             plain[w] = 0;
             let mut c = base;
-            'first: while c < end {
+            'first: loop {
                 let mut v0 = ld(4 + 64 * c);
                 let (mut hi, mut crm) = (_mm512_movepi8_mask(v0), _mm512_cmpeq_epi8_mask(v0, cr));
                 // ASCII with no CR in it or before it: a boundary at every byte. A run of
@@ -198,13 +207,14 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                 // keep alive; and the other chunks do not pass through it.
                 while (hi | crm | cr_in) == 0 {
                     bounds[c] = !0;
-                    acc |= 1 << (c - base);
+                    let last = acc & 1 != 0;
+                    acc = acc >> 1 | 1 << 63;
                     c += 1;
-                    if c == end { break 'first; }
+                    if last { break 'first; }
                     v0 = ld(4 + 64 * c);
                     (hi, crm) = (_mm512_movepi8_mask(v0), _mm512_cmpeq_epi8_mask(v0, cr));
                 }
-                'chunk: {
+                let ok = 'chunk: {
                 let k0 = _mm512_cmplt_epi8_mask(v0, _mm512_set1_epi8(-64));
                 let mut starts = !k0;
                 let after_cr = (crm << 1) | cr_in;
@@ -217,7 +227,7 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                 let mut ok = true;
                 if leads != 0 {
                     // Every lead E0: a chunk that may be of one script.
-                    if _mm512_mask_cmpneq_epi8_mask(all, v0, e0c) == 0 { plain[w] |= 1 << (c - base); break 'chunk; }
+                    if _mm512_mask_cmpneq_epi8_mask(all, v0, e0c) == 0 { plain[w] |= 1 << (c % 64); break 'chunk false; }
                     // What follows a lead is read past it.
                     let (p, v1) = (4 + 64 * c, ld(5 + 64 * c));
                     let three_up = _mm512_cmpge_epu8_mask(v0, e0c);
@@ -297,15 +307,20 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                     }
                 }
                 }
-                acc |= (ok as u64) << (c - base);
-                }
+                ok
+                };
+                let last = acc & 1 != 0;
+                acc = acc >> 1 | (ok as u64) << 63;
                 c += 1;
+                if last { break; }
             }
+            let acc = acc >> (64 - n);
             // The second: chunks of one script under E0, and ASCII. Its 128 code points are
             // a row, and a byte of the row holds every bit the rules ask of such a text.
             // `opened` are the chunks a conjunct is open into. A chunk of more scripts, or
             // of marks alone, is left to the three passes.
-            let (mut todo, mut done, mut opened) = (plain[w], 0u64, (open_at == base) as u64);
+            let (mut todo, mut done, mut opened) = (plain[w], 0u64, kept.read_volatile());
+            let (mut open_in, mut held) = (0u64, kept.add(1).read_volatile() as u8);
             while todo != 0 {
                 let i = todo.trailing_zeros() as usize;
                 todo &= todo - 1;
@@ -330,18 +345,21 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                 // Marks alone would hand on whatever the chunk was handed.
                 if has(PLAIN) | join != all || starts & !join == 0 { continue; }
                 let mut gone = 0;
-                if link != 0 || open_at == c {
+                let open = opened >> i & 1 != 0;
+                if link != 0 || open {
                     // GB9c on bytes: from a linker to the lead after it, through the
                     // bytes of the linkers and marks that keep a conjunct open, onto a
                     // consonant. A lead after a run of continuation bytes is one carry.
                     let chain = has(CHAIN);
                     let (next, over) = (link << 1).overflowing_add(k0);
-                    let from_link = next & !k0 | if open_at == c { !k0 & (!k0).wrapping_neg() } else { 0 };
+                    let from_link = next & !k0 | if open { !k0 & (!k0).wrapping_neg() } else { 0 };
                     let run = ((chain << 1).wrapping_add(k0) & !k0).wrapping_sub(chain);
                     let (to, through) = from_link.overflowing_add(run);
                     gone = to & !run & has(CONS);
-                    open_at = usize::MAX;
-                    if over || through || link >> 63 != 0 { open_at = c + 1; opened |= 2 << i; }
+                    // Open into the next chunk: its bit, or past the word the bit handed on.
+                    let out = ((over || through || link >> 63 != 0) as u64) << i;
+                    opened |= out << 1;
+                    open_in |= out >> 63;
                 }
                 let ctl = _mm512_cmplt_epu8_mask(v0, _mm512_set1_epi8(0x20)) | _mm512_cmpeq_epi8_mask(v0, _mm512_set1_epi8(0x7F));
                 // The byte before the text is a control; one of two bytes may end before the chunk or in it.
@@ -354,6 +372,8 @@ pub unsafe fn scout(q: &Plain, buf: &[u8], len: usize, from: usize, to: usize, b
                 bounds[c] = starts & !(join & !after) & !gone;
                 done |= 1 << i;
             }
+            kept.write_volatile(open_in);
+            kept.add(1).write_volatile(held as u64);
             // A conjunct open into a chunk that did not look for it.
             plain[w] = (acc | done) & !(opened & !done);
         }

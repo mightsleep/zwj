@@ -265,6 +265,28 @@ fn stretch_after_a_mark_keeps_the_scan() {
     }
 }
 
+/// The scout over words of chunks in one call is the scout called a word at a
+/// time: a conjunct open over the end of a word is handed on, into a chunk of
+/// its script and into one of two.
+#[test]
+fn scout_over_words_is_the_scout_of_a_word() {
+    let Some(k) = kernel() else { return };
+    for tail in ["я".repeat(40), "\u{915}".repeat(30)] {
+        for pad in 0..12 {
+            let text = format!("{}\u{915}\u{94D}\u{915}{tail}{}", "x".repeat(4084 + pad), "y".repeat(300));
+            let (mut a, mut b) = (bufs(&text), bufs(&text));
+            let chunks = text.len().div_ceil(64);
+            unsafe {
+                zwj::scout::scout(&k.pl, &a.buf, text.len(), 0, chunks, &mut a.bounds, &mut a.plain);
+                for w in 0..chunks.div_ceil(64) {
+                    zwj::scout::scout(&k.pl, &b.buf, text.len(), 64 * w, (64 * w + 64).min(chunks), &mut b.bounds, &mut b.plain);
+                }
+            }
+            assert_eq!((a.bounds, a.plain), (b.bounds, b.plain), "pad {pad}");
+        }
+    }
+}
+
 /// A mark after a control starts a cluster, after anything else it does not,
 /// and the scout looks for the controls of one byte and of two itself, at
 /// every offset in a chunk and across its end.
