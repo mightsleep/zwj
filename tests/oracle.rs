@@ -1,0 +1,221 @@
+//! The oracle. Three witnesses, each against the next: the test file of
+//! UAX #29 against the rules written as a machine, the machine against the
+//! formula, and the formula's scalar form against the AVX-512 passes; then
+//! `unicode-segmentation` on real text, which shares no code with any of them.
+//!
+//! Needs `ucd/` (run `./fetch-ucd.sh`). The corpus test passes on an empty
+//! `corpus/`, and the tests of the passes pass on a machine without
+//! AVX-512: both say so on stderr.
+
+use std::fs;
+use unicode_segmentation::UnicodeSegmentation;
+use zwj::classify::{Cache, Stats, Store, Tables, scalar, simd};
+use zwj::pipeline::{Pass2, bufs, fused, pass2_tables, pipeline, segmented, words};
+use zwj::ucd::{Sym, automaton_breaks, classes, formula_breaks, props, table_bytes};
+
+fn ucd() -> Vec<Sym> {
+    assert!(fs::exists("ucd/GraphemeBreakTest.txt").unwrap(), "no ucd/: run ./fetch-ucd.sh");
+    props()
+}
+
+/// The lines of GraphemeBreakTest.txt: code points, and whether a break
+/// comes before each.
+fn break_tests() -> Vec<(Vec<u32>, Vec<bool>)> {
+    let file = fs::read_to_string("ucd/GraphemeBreakTest.txt").unwrap();
+    let tests: Vec<_> = file.lines().filter_map(|line| {
+        let l = line.split('#').next().unwrap().trim();
+        if l.is_empty() { return None; }
+        let toks: Vec<&str> = l.split_whitespace().collect();
+        let cps: Vec<u32> = toks.iter().skip(1).step_by(2).map(|t| u32::from_str_radix(t, 16).unwrap()).collect();
+        let want = toks.iter().step_by(2).take(cps.len()).map(|t| *t == "÷").collect();
+        Some((cps, want))
+    }).collect();
+    assert!(tests.len() > 500, "GraphemeBreakTest.txt has {} tests", tests.len());
+    tests
+}
+
+fn xorshift(seed: u64) -> impl FnMut(u64) -> u64 {
+    let mut x = seed;
+    move |n| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x % n }
+}
+
+/// Strings over the classes, with long runs of one class so that carries
+/// cross words of 64.
+fn random_classes(syms: &[Sym], rnd: &mut impl FnMut(u64) -> u64, max: u64) -> Vec<Sym> {
+    let len = 1 + rnd(max) as usize;
+    let any = |rnd: &mut dyn FnMut(u64) -> u64| syms[rnd(syms.len() as u64) as usize];
+    let alpha: Vec<Sym> = (0..1 + rnd(6)).map(|_| any(rnd)).collect();
+    let mut s = Vec::with_capacity(len);
+    while s.len() < len {
+        let c = if rnd(4) == 0 { any(rnd) } else { alpha[rnd(alpha.len() as u64) as usize] };
+        for _ in 0..1 + if rnd(5) == 0 { rnd(90) } else { 0 } { if s.len() < len { s.push(c) } }
+    }
+    s
+}
+
+#[test]
+fn machine_passes_the_break_test() {
+    let p = ucd();
+    for (cps, want) in break_tests() {
+        let syms: Vec<Sym> = cps.iter().map(|&c| p[c as usize]).collect();
+        assert_eq!(automaton_breaks(&syms), want, "{cps:04X?}");
+    }
+}
+
+#[test]
+fn formula_passes_the_break_test() {
+    let p = ucd();
+    for (cps, want) in break_tests() {
+        let syms: Vec<Sym> = cps.iter().map(|&c| p[c as usize]).collect();
+        assert_eq!(formula_breaks(&syms), want, "{cps:04X?}");
+    }
+}
+
+#[test]
+fn formula_agrees_with_the_machine() {
+    let syms = classes(&ucd());
+    let mut rnd = xorshift(0x9E37_79B9_7F4A_7C15);
+    for it in 0..300_000 {
+        let s = random_classes(&syms, &mut rnd, if it % 10 == 0 { 600 } else { 140 });
+        let (a, f) = (automaton_breaks(&s), formula_breaks(&s));
+        if a != f {
+            let i = a.iter().zip(&f).position(|(u, v)| u != v).unwrap();
+            panic!("string {it}, position {i}: machine {}, formula {}; around {:?}", a[i], f[i], &s[i.saturating_sub(4)..(i + 2).min(s.len())]);
+        }
+    }
+}
+
+// The passes.
+
+struct Kernel { p: Vec<Sym>, t: Tables, q: Pass2, ascii: [u8; 128] }
+
+/// None, and a line on stderr, where the passes cannot run.
+fn kernel() -> Option<Kernel> {
+    let have = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vbmi")
+        && is_x86_feature_detected!("avx512vbmi2") && is_x86_feature_detected!("avx512bitalg") && is_x86_feature_detected!("bmi2");
+    if !have { eprintln!("skipped: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); return None; }
+    let p = ucd();
+    let t = Tables::from_bytes(&table_bytes(&p));
+    let q = pass2_tables(&t, &words(&t));
+    let ascii = core::array::from_fn(|c| t.rows[t.block_row[c >> 6] as usize][c & 63]);
+    Some(Kernel { p, t, q, ascii })
+}
+
+fn offsets(bounds: &[u64]) -> Vec<usize> {
+    bounds.iter().enumerate().flat_map(|(c, &x)| (0..64).filter(move |i| x >> i & 1 == 1).map(move |i| 64 * c + i)).collect()
+}
+
+/// Cluster starts by the three passes, and by the same passes over segments.
+fn starts(k: &Kernel, text: &str) -> Vec<usize> {
+    let mut b = bufs(text);
+    let mut st = Stats::default();
+    pipeline(&k.t, &k.q, text, &mut b, &mut st);
+    let three = offsets(&b.bounds);
+    for runs in [false, true] {
+        unsafe { segmented(&k.t, &k.q, &k.ascii, text, &mut b, &mut st, &mut Cache::new(), &mut 0, runs) };
+        assert_eq!(offsets(&b.bounds), three, "segmented (runs {runs}), {} bytes", text.len());
+    }
+    three
+}
+
+/// Cluster starts by the passes fused into one.
+fn fused_starts(k: &Kernel, text: &str) -> Vec<usize> {
+    let mut b = bufs(text);
+    fused(&k.t, &k.q, text, &mut b, &mut Stats::default());
+    offsets(&b.bounds)
+}
+
+/// Cluster starts by the machine.
+fn machine_starts(p: &[Sym], text: &str) -> Vec<usize> {
+    let syms: Vec<Sym> = text.chars().map(|c| p[c as usize]).collect();
+    text.char_indices().zip(automaton_breaks(&syms)).filter(|(_, b)| *b).map(|((i, _), _)| i).collect()
+}
+
+#[test]
+fn classifier_knows_every_code_point() {
+    let Some(k) = kernel() else { return };
+    // Every scalar value in order, then every one next to a far neighbour,
+    // so that the row cache both hits and misses.
+    let mut text: String = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
+    let mut rnd = xorshift(0x2545_F491_4F6C_DD1D);
+    for _ in 0..400_000 { if let Some(c) = char::from_u32(rnd(0x110000) as u32) { text.push(c) } }
+    let len = text.len();
+    let mut buf = vec![0u8; 4];
+    buf.extend_from_slice(text.as_bytes());
+    buf.extend_from_slice(&[0u8; 128]);
+    let (mut want, mut got) = (vec![0u8; len], vec![0u8; buf.len()]);
+    scalar(&k.t, &text, &mut want);
+    unsafe { simd(&k.t, &buf, len, &mut Store(&mut got), &mut Stats::default()) };
+    for (i, c) in text.char_indices() {
+        let e = i + c.len_utf8() - 1;
+        assert_eq!(got[e], want[e], "U+{:04X} at byte {e}: {} is {}", c as u32, k.t.names[got[e] as usize], k.t.names[want[e] as usize]);
+    }
+}
+
+#[test]
+fn passes_pass_the_break_test() {
+    let Some(k) = kernel() else { return };
+    for (cps, want) in break_tests() {
+        let Some(text) = cps.iter().map(|&c| char::from_u32(c)).collect::<Option<String>>() else { continue };
+        let want: Vec<usize> = text.char_indices().zip(&want).filter(|(_, b)| **b).map(|((i, _), _)| i).collect();
+        assert_eq!(starts(&k, &text), want, "{cps:04X?}");
+    }
+}
+
+/// A few code points of every class, one of each UTF-8 length where the
+/// class has them, so that the strings are random in bytes as well.
+fn samples(k: &Kernel) -> Vec<Vec<char>> {
+    classes(&k.p).iter().map(|s| {
+        let mut v = Vec::new();
+        for lo in [0u32, 0x80, 0x800, 0x10000] {
+            v.extend((lo..0x110000).filter_map(char::from_u32).filter(|&c| k.p[c as usize] == *s).take(3));
+        }
+        v
+    }).collect()
+}
+
+fn random_text(syms: &[Sym], of: &[Vec<char>], rnd: &mut impl FnMut(u64) -> u64, max: u64) -> String {
+    let s = random_classes(syms, rnd, max);
+    s.iter().map(|x| { let v = &of[syms.iter().position(|y| y == x).unwrap()]; v[rnd(v.len() as u64) as usize] }).collect()
+}
+
+#[test]
+fn passes_agree_with_the_machine() {
+    let Some(k) = kernel() else { return };
+    let (syms, of) = (classes(&k.p), samples(&k));
+    let mut rnd = xorshift(0xD6E8_FEB8_6659_FD93);
+    assert_eq!(starts(&k, ""), [0usize; 0]);
+    for it in 0..20_000 {
+        let text = random_text(&syms, &of, &mut rnd, if it % 10 == 0 { 3000 } else { 200 });
+        assert_eq!(starts(&k, &text), machine_starts(&k.p, &text), "string {it}: {:04X?}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+#[ignore = "wrong where a run of regional indicators crosses a chunk holding an odd number of code points"]
+fn fused_agrees_with_the_machine() {
+    let Some(k) = kernel() else { return };
+    let (syms, of) = (classes(&k.p), samples(&k));
+    let mut rnd = xorshift(0xA076_1D64_78BD_642F);
+    for it in 0..20_000 {
+        let text = random_text(&syms, &of, &mut rnd, if it % 10 == 0 { 3000 } else { 200 });
+        assert_eq!(fused_starts(&k, &text), machine_starts(&k.p, &text), "string {it}: {:04X?}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn corpus_agrees_with_unicode_segmentation() {
+    let Some(k) = kernel() else { return };
+    let mut files: Vec<_> = fs::read_dir("corpus").into_iter().flatten().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    if files.is_empty() { eprintln!("skipped: corpus/ is empty; any UTF-8 text will do"); }
+    for f in files {
+        let text = fs::read_to_string(&f).unwrap();
+        let ours = starts(&k, &text);
+        assert_eq!(ours, machine_starts(&k.p, &text), "{}: the machine", f.display());
+        assert!(fused_starts(&k, &text) == ours, "{}: fused", f.display());
+        let theirs: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+        assert_eq!(ours.len(), theirs.len(), "{}: clusters", f.display());
+        assert!(ours == theirs, "{}: first difference at byte {:?}", f.display(), ours.iter().zip(&theirs).find(|(a, b)| a != b));
+    }
+}

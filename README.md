@@ -29,11 +29,22 @@ start.
 
 ## The oracle
 
-- `GraphemeBreakTest.txt` of Unicode 18: 853 of 853, by the machine and
-  by the formula.
+- `GraphemeBreakTest.txt` of Unicode 18: 853 of 853, by the rules
+  written as a machine, by the formula, and by the passes.
 - 300 000 random strings over the 19 classes, formula against machine.
+- Every code point through the classifier, against a scalar lookup.
+- 20 000 random texts through the passes, against the machine.
 - Ten texts in ten scripts: the same clusters as `unicode-segmentation`
   on every one.
+
+```sh
+cargo nextest run
+```
+
+One test is ignored: the variant that fuses the three passes into one
+is wrong where a run of regional indicators crosses a chunk holding an
+odd number of code points. It is also the slower variant, and not the
+one in the table below.
 
 ## Numbers
 
@@ -61,14 +72,14 @@ return.
 
 ```sh
 ./fetch-ucd.sh                      # UCD files into ucd/, not kept in the tree
-cargo run --release -- tables       # ucd/tables.bin for the classifier
-cargo run --release                 # the machine, and the conformance test
-cargo run --release -- formula      # the formula against the test and the machine
+cargo run --release --bin zwj -- tables   # ucd/tables.bin, for the two binaries below
+cargo run --release --bin zwj             # the machine, minimised, in the monoid analyser's format
 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin pipeline -- corpus/*.txt
 LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin pipeline -- corpus/*.txt
 ```
 
-`corpus/` is not in the tree either: any UTF-8 text will do.
+`corpus/` is not in the tree either: any UTF-8 text will do. The tests
+need `ucd/`, and read `corpus/` if it is there.
 
 ## What is missing
 
