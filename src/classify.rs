@@ -2,7 +2,7 @@
 use std::arch::x86_64::*;
 use std::fs;
 
-pub struct Tables { pub block_row: Vec<u8>, pub rows: Vec<[u8; 64]>, pub bitmap: [u8; 128], pub names: Vec<String>, m7: [u8; 256], tr: [u8; 64] }
+pub struct Tables { pub block_row: Vec<u8>, pub rows: Vec<[u8; 64]>, pub bitmap: [u8; 128], pub names: Vec<String>, lv: [u8; 128] }
 
 pub fn load() -> Tables { Tables::from_bytes(&fs::read("ucd/tables.bin").expect("run `zwj tables` first")) }
 
@@ -16,11 +16,10 @@ pub fn from_bytes(b: &[u8]) -> Tables {
     let at = n + 1 + 64 * nr;
     let bitmap = b[at..at + 128].try_into().unwrap();
     let names = String::from_utf8(b[at + 128..].to_vec()).unwrap().lines().map(str::to_string).collect();
-    // m mod 7 for idx8 = block - 0x280, m = idx8 - 0x30; r = (-8m) mod 28.
-    let mut m7 = [0u8; 256];
-    for (i, x) in m7.iter_mut().enumerate().skip(0x30) { *x = ((i - 0x30) % 7) as u8; }
-    let tr = core::array::from_fn(|k| ((28 - (8 * (k % 7)) % 28) % 28) as u8);
-    Tables { block_row, rows, bitmap, names, m7, tr }
+    // For Hangul: the three bytes of a syllable summed are L + y + x + 0xE0, and the
+    // seven low bits of that tell L + y + x, which is 10..137 there. 3 where it is 2 mod 7.
+    let lv = core::array::from_fn(|j| { let s = (j + 32) % 128; 3 * (((if s < 10 { s + 128 } else { s }) % 7 == 2) as u8) });
+    Tables { block_row, rows, bitmap, names, lv }
 }
 }
 
@@ -103,8 +102,7 @@ pub unsafe fn simd_cached<S: Sink>(t: &Tables, buf: &[u8], len: usize, sink: &mu
         let offs = _mm512_set1_epi64(0x3830_2820_1810_0800);
         let other = _mm512_set1_epi8(OTHER as i8);
 
-        let t_m7: [__m512i; 4] = core::array::from_fn(|q| _mm512_loadu_si512(t.m7.as_ptr().add(64 * q) as *const _));
-        let t_r = _mm512_loadu_si512(t.tr.as_ptr() as *const _);
+        let (lv_lo, lv_hi) = (_mm512_loadu_si512(t.lv.as_ptr() as *const _), _mm512_loadu_si512(t.lv.as_ptr().add(64) as *const _));
         let hangul_row = &t.rows[t.block_row[0x2B0] as usize];
         // Kana and CJK punctuation, U+3000..30FF: two wide rows held like ASCII.
         // Loaded where used: four zmm held across the loop cost the ASCII path its registers.
@@ -134,31 +132,29 @@ pub unsafe fn simd_cached<S: Sink>(t: &Tables, buf: &[u8], len: usize, sink: &mu
                 let k1 = vm1;
                 let k2 = _mm512_maskz_mov_epi8(k0 & km1, vm2);
                 let k3 = _mm512_maskz_mov_epi8(k0 & km1 & km2, vm3);
-                // Hangul syllables: cp - 0xAC00 = 64m + o and 64 = 8 (mod 28), so the class
-                // depends on m mod 7 and o only: three compares, no row. Block 0x35E also
-                // holds Jamo Extended-B and goes through the cache.
+                // Hangul syllables are LV or LVT by cp - 0xAC00 mod 28: no row. Block 0x35E
+                // also holds Jamo Extended-B and goes through the cache.
                 let is3 = todo & k0 & km1 & !km2;
                 // One compare splits the leads: below 0xE3 (Indic, Thai, punctuation) skips
                 // both Hangul and the bitmap-first order.
                 let big = if is3 != 0 { _mm512_mask_cmpge_epu8_mask(is3, k2, _mm512_set1_epi8(0xE3u8 as i8)) } else { 0 };
-                let lead_hangul = if big != 0 { _mm512_mask_cmpge_epu8_mask(big, k2, _mm512_set1_epi8(0xEAu8 as i8))
-                    & _mm512_cmple_epu8_mask(k2, _mm512_set1_epi8(0xEDu8 as i8)) } else { 0 };
+                // A range is one compare of the distance from its start: here a compare into a
+                // mask is as dear as a shuffle, one a cycle, and a chunk is paid in those.
+                let from_ea = _mm512_sub_epi8(k2, _mm512_set1_epi8(0xEAu8 as i8));
+                let lead_hangul = if big != 0 { _mm512_mask_cmple_epu8_mask(big, from_ea, _mm512_set1_epi8(3)) } else { 0 };
                 let mut syl = 0;
                 if lead_hangul != 0 {
                     // idx8 = block - 0x280 = (lead - 0xEA) << 6 | (b2 & 0x3F); the 16-bit shift leaks
                     // into the byte above only bits the 0xC0 mask drops.
-                    let lead2 = _mm512_and_si512(_mm512_sub_epi8(k2, _mm512_set1_epi8(0xEAu8 as i8)), _mm512_set1_epi8(3));
+                    let lead2 = _mm512_and_si512(from_ea, _mm512_set1_epi8(3));
                     let idx8 = _mm512_ternarylogic_epi32(_mm512_slli_epi16(lead2, 6), _mm512_set1_epi8(0xC0u8 as i8),
                         _mm512_and_si512(k1, _mm512_set1_epi8(0x3F)), 0xEA);
-                    syl = _mm512_mask_cmpge_epu8_mask(lead_hangul, idx8, _mm512_set1_epi8(0x30))
-                        & _mm512_cmple_epu8_mask(idx8, _mm512_set1_epi8(0xDDu8 as i8));
-                    let lo = _mm512_permutex2var_epi8(t_m7[0], idx8, t_m7[1]);
-                    let m7 = _mm512_mask_mov_epi8(lo, _mm512_movepi8_mask(idx8), _mm512_permutex2var_epi8(t_m7[2], idx8, t_m7[3]));
-                    // LV iff (8m + o) % 28 == 0 iff o - r is 0, 28 or 56, r = (-8m) mod 28.
-                    let r = _mm512_permutexvar_epi8(m7, t_r);
-                    let d = _mm512_sub_epi8(_mm512_and_si512(v0, _mm512_set1_epi8(0x3F)), r);
-                    let lv = syl & (_mm512_cmpeq_epi8_mask(d, _mm512_setzero_si512())
-                        | _mm512_cmpeq_epi8_mask(d, _mm512_set1_epi8(28)) | _mm512_cmpeq_epi8_mask(d, _mm512_set1_epi8(56)));
+                    syl = _mm512_mask_cmple_epu8_mask(lead_hangul, _mm512_sub_epi8(idx8, _mm512_set1_epi8(0x30)), _mm512_set1_epi8(0xADu8 as i8));
+                    // LV iff cp - 0xAC00 is 0 mod 28: 0 mod 4, which the last byte tells, and 0 mod 7.
+                    // 4096 and 64 are 1 mod 7 and 0xAC00 is 2: the bytes summed are to be 2 mod 7,
+                    // one lookup; it answers 3 and the two low bits of the last byte take it away.
+                    let sum = _mm512_add_epi8(_mm512_add_epi8(k2, k1), v0);
+                    let lv = _mm512_mask_cmpeq_epi8_mask(syl, _mm512_andnot_si512(v0, _mm512_permutex2var_epi8(lv_lo, sum, lv_hi)), _mm512_set1_epi8(3));
                     cls = _mm512_mask_mov_epi8(cls, syl, lvt);
                     cls = _mm512_mask_mov_epi8(cls, lv, lv_c);
                     todo &= !syl;
