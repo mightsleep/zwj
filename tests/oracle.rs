@@ -123,7 +123,7 @@ fn starts(k: &Kernel, text: &str) -> Vec<usize> {
 fn leveled_starts(k: &Kernel, text: &str) -> Vec<usize> {
     let mut b = bufs(text);
     let pl = zwj::scout::plain(&k.t);
-    unsafe { zwj::pipeline::leveled(&k.t, &k.q, &pl, &mut zwj::scout::Rows::new(), text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
+    unsafe { zwj::pipeline::leveled(&k.t, &k.q, &pl, text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
     offsets(&b.bounds)
 }
 
@@ -200,6 +200,32 @@ fn passes_agree_with_the_machine() {
     }
 }
 
+/// Every code point alone, a chunk full of it: the scout may call the chunk
+/// plain only where the class breaks always, and does for the letters it is
+/// there for.
+#[test]
+fn scout_takes_no_code_point_that_joins() {
+    let Some(k) = kernel() else { return };
+    let (pl, always) = (zwj::scout::plain(&k.t), zwj::scout::always(&k.t));
+    let plain = |c: char| {
+        let text: String = core::iter::repeat_n(c, 192usize.div_ceil(c.len_utf8()) + 1).collect();
+        let mut b = bufs(&text);
+        unsafe { zwj::scout::scout(&pl, &b.buf, text.len(), 0, text.len().div_ceil(64), &mut b.bounds, &mut b.plain) };
+        b.plain[0] >> 1 & 1 == 1
+    };
+    let mut taken = 0;
+    for c in (0..0x110000).filter_map(char::from_u32) {
+        let cp = c as usize;
+        let breaks = always[k.t.rows[k.t.block_row[cp >> 6] as usize][cp & 63] as usize];
+        let p = plain(c);
+        assert!(breaks || !p, "U+{cp:04X} joins and the scout took it");
+        taken += (breaks && p) as usize;
+    }
+    for c in "a\nяé—、むアﾊ中한힣😀".chars() { assert!(plain(c), "{c:?} left to the passes"); }
+    // Most of what breaks always is taken; the rest is the private use planes and the dense leads.
+    assert!(taken > 800_000, "{taken}");
+}
+
 /// Long stretches the scout takes, of every UTF-8 length and with the line
 /// ends in them, and between them short ones of anything: every way into a
 /// stretch and out of it, at every byte of a chunk.
@@ -207,7 +233,7 @@ fn passes_agree_with_the_machine() {
 fn levels_agree_with_the_machine() {
     let Some(k) = kernel() else { return };
     let (syms, of) = (classes(&k.p), samples(&k));
-    let plain: Vec<char> = "a z\n\r.é©яд、中あア한😀🙂\u{20000}".chars().collect();
+    let plain: Vec<char> = "a z\n\r.é©яд—、むﾊ中あア한힣😀🙂\u{20000}".chars().collect();
     let mut rnd = xorshift(0x8EBC_6AF0_9C88_C6E3);
     for it in 0..3_000 {
         let mut text = String::new();

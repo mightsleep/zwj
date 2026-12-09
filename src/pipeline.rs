@@ -332,7 +332,7 @@ fn find(w: &[u64], from: usize, end: usize, want: bool) -> usize {
 /// which costs less than leaving it. A stretch is entered with the class of
 /// the code point before it and nothing else: that one breaks always too.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2,bmi1,popcnt,lzcnt")]
-pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, rows: &mut crate::scout::Rows, text: &str, b: &mut Bufs, st: &mut Stats, cache: &mut Cache, segs: &mut u64) -> usize {
+pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, text: &str, b: &mut Bufs, st: &mut Stats, cache: &mut Cache, segs: &mut u64) -> usize {
     unsafe {
         let cpu = hakmem::isa::X86V4::detect().expect("x86-64-v4");
         let bytes = text.as_bytes();
@@ -344,7 +344,7 @@ pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, rows: &mu
         let (mut skip, mut wait) = (0usize, 0usize);
         for w in 0..chunks.div_ceil(64) {
             if wait > 0 { wait -= 1; b.plain[w] = 0; continue; }
-            crate::scout::scout(t, pl, rows, &b.buf, len, 64 * w, (64 * w + 64).min(chunks), &mut b.bounds, &mut b.plain);
+            crate::scout::scout(pl, &b.buf, len, 64 * w, (64 * w + 64).min(chunks), &mut b.bounds, &mut b.plain);
             if b.plain[w].count_ones() < 16 { skip = (2 * skip).clamp(1, 8); wait = skip; } else { skip = 0; }
         }
         let mut before = true;

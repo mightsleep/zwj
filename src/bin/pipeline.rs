@@ -65,11 +65,10 @@ fn main() {
         println!("{name:>6}: segmented {:.2} GB/s, same bounds: {same_s}, clusters {ns}, non-ASCII segments {segs}", (len * reps) as f64 / 1e9 / ts);
         let pl = zwj::scout::plain(&t);
         let mut lsegs = 0;
-        let mut rows = unsafe { zwj::scout::Rows::new() };
-        unsafe { leveled(&t, &q, &pl, &mut rows, &text, &mut b, &mut st, &mut cache, &mut lsegs) };
+        unsafe { leveled(&t, &q, &pl, &text, &mut b, &mut st, &mut cache, &mut lsegs) };
         let same_l = three == b.bounds;
-        let (tl, nl) = bench(reps, || unsafe { leveled(&t, &q, &pl, &mut rows, black_box(&text), &mut b, &mut st, &mut cache, &mut 0) });
-        let (tsc, _) = bench(reps, || { unsafe { zwj::scout::scout(&t, &pl, &mut rows, black_box(&b.buf), len, 0, len.div_ceil(64), &mut b.bounds, &mut b.plain) }; 0 });
+        let (tl, nl) = bench(reps, || unsafe { leveled(&t, &q, &pl, black_box(&text), &mut b, &mut st, &mut cache, &mut 0) });
+        let (tsc, _) = bench(reps, || { unsafe { zwj::scout::scout(&pl, black_box(&b.buf), len, 0, len.div_ceil(64), &mut b.bounds, &mut b.plain) }; 0 });
         let done = b.plain[..len.div_ceil(64).div_ceil(64)].iter().map(|x| x.count_ones() as usize).sum::<usize>();
         println!("{name:>6}: leveled {:.2} GB/s, same bounds: {same_l}, clusters {nl}, stretches {lsegs}, plain chunks {:.0}%, scout alone {:.1} GB/s", (len * reps) as f64 / 1e9 / tl, 100.0 * done as f64 / len.div_ceil(64) as f64, (len * reps) as f64 / 1e9 / tsc);
         let (tx, nx) = bench(reps, || xutf::graphemes_str(black_box(&text)).count());
