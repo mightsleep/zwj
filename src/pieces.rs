@@ -1,0 +1,143 @@
+//! What a bitmap over the bytes of a text is for. The passes leave a bit at
+//! the first byte of every cluster, and a compare for line ends leaves one
+//! at the first byte of every line; the questions asked of a text in
+//! clusters or in lines are questions of that bitmap, and none of them
+//! reads the text again. How many there are is a count of bits, where the
+//! fifth one starts is a select, which one a byte is in is a rank, and the
+//! start at or before a byte is the two together.
+//!
+//! Rank and select are `hakmem::rank9`: a directory a third the size of the
+//! bitmap, which is an eighth of the text, and no loop that depends on
+//! where the bits are.
+
+use core::ops::Range;
+use hakmem::rank9::Rank9;
+
+/// A text cut into pieces, and a bit at the byte where each starts: the
+/// first at byte 0. Offsets are bytes of the text, indices count pieces
+/// from 0.
+pub struct Pieces<'a> {
+    text: &'a str,
+    bits: Vec<u64>,
+    counts: Vec<u64>,
+    select: Vec<u64>,
+}
+
+impl<'a> Pieces<'a> {
+    /// From a bitmap over the bytes of `text`: a bit at byte 0, at every
+    /// other byte where a piece starts, and none past the end.
+    pub fn from_bits(text: &'a str, bits: Vec<u64>) -> Pieces<'a> {
+        debug_assert!(bits.len() == text.len().div_ceil(64) && bits.first().is_none_or(|w| w & 1 == 1));
+        let (mut counts, mut select) = (vec![0; Rank9::counts_len(bits.len())], vec![0; Rank9::select_len(bits.len())]);
+        Rank9::build(&bits, &mut counts, &mut select);
+        Pieces { text, bits, counts, select }
+    }
+
+    fn dir(&self) -> Rank9<'_> {
+        Rank9::from_parts(&self.bits, &self.counts, &self.select)
+    }
+
+    pub fn text(&self) -> &'a str {
+        self.text
+    }
+
+    /// The bitmap: bit `i % 64` of word `i / 64` is set where a piece starts at byte `i`.
+    pub fn bits(&self) -> &[u64] {
+        &self.bits
+    }
+
+    /// How many pieces the text has.
+    pub fn count(&self) -> usize {
+        self.dir().count_ones()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Whether a piece starts or the text ends at byte `at`.
+    pub fn is_boundary(&self, at: usize) -> bool {
+        at == self.text.len() || at < self.text.len() && self.bits[at / 64] >> (at % 64) & 1 == 1
+    }
+
+    /// The last boundary at or before byte `at`: where the piece that
+    /// holds the byte starts. `at` is at most the length of the text.
+    pub fn floor(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        if at == self.text.len() { at } else { self.offset(self.index(at)).unwrap() }
+    }
+
+    /// The first boundary at or after byte `at`.
+    pub fn ceil(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        self.offset(self.dir().rank(at)).unwrap()
+    }
+
+    /// The boundary after byte `at`: where a cursor at `at` goes right.
+    /// `None` at the end of the text.
+    pub fn next(&self, at: usize) -> Option<usize> {
+        (at < self.text.len()).then(|| self.ceil(at + 1))
+    }
+
+    /// The boundary before byte `at`: where a cursor at `at` goes left.
+    /// `None` at the start of the text.
+    pub fn prev(&self, at: usize) -> Option<usize> {
+        (at > 0).then(|| self.floor(at - 1))
+    }
+
+    /// The index of the piece that holds byte `at`, which is less than
+    /// the length of the text.
+    pub fn index(&self, at: usize) -> usize {
+        assert!(at < self.text.len());
+        // The starts up to and with `at`, less the one of its own piece.
+        self.dir().rank(at + 1) - 1
+    }
+
+    /// The byte where piece `k` starts; the length of the text for the
+    /// one after the last, `None` further on.
+    pub fn offset(&self, k: usize) -> Option<usize> {
+        self.dir().select(k).or((k == self.count()).then_some(self.text.len()))
+    }
+
+    /// Piece `k`.
+    pub fn get(&self, k: usize) -> Option<&'a str> {
+        let from = self.offset(k).filter(|&i| i < self.text.len())?;
+        Some(&self.text[from..self.offset(k + 1).unwrap()])
+    }
+
+    /// The pieces `range`, as much of it as the text has.
+    pub fn slice(&self, range: Range<usize>) -> &'a str {
+        let end = self.offset(range.end).unwrap_or(self.text.len());
+        &self.text[self.offset(range.start).unwrap_or(end).min(end)..end]
+    }
+
+    /// The first `n` pieces, or the text where it has no more.
+    pub fn truncate(&self, n: usize) -> &'a str {
+        self.slice(0..n)
+    }
+
+    /// The bytes where pieces start, in order.
+    pub fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bits.iter().enumerate().flat_map(|(w, &x)| {
+            let mut x = x;
+            core::iter::from_fn(move || {
+                (x != 0).then(|| {
+                    let i = x.trailing_zeros() as usize;
+                    x &= x - 1;
+                    64 * w + i
+                })
+            })
+        })
+    }
+
+    /// The pieces, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &'a str> + '_ {
+        let text = self.text;
+        let mut from = 0;
+        self.offsets().chain([text.len()]).skip(1).map(move |to| {
+            let s = &text[from..to];
+            from = to;
+            s
+        })
+    }
+}

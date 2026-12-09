@@ -66,3 +66,33 @@ fn corpus_answers_as_the_list_of_clusters() {
         check(&s.clusters(text), text);
     }
 }
+
+/// Where lines start, by the definition read a byte at a time.
+fn line_starts(text: &str) -> Vec<usize> {
+    let b = text.as_bytes();
+    (0..b.len()).filter(|&i| i == 0 || b[i - 1] == b'\n' || b[i - 1] == b'\r' && b[i] != b'\n').collect()
+}
+
+#[test]
+fn lines_start_after_their_ends() {
+    let parts = ["", "a", "line", "\n", "\r\n", "\r", "\n\n", "\r\r\n", "é", "a much longer line than a chunk of sixty-four bytes can hold, to carry over one"];
+    let mut seed = 5u64;
+    let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+    for round in 0..3000 {
+        let mut text = "x".repeat(round % 66);
+        for _ in 0..rnd(40) { text.push_str(parts[rnd(parts.len() as u64) as usize]); }
+        let lines = zwj::lines(&text);
+        assert!(lines.offsets().eq(line_starts(&text)), "{text:?}");
+        assert_eq!(lines.count(), line_starts(&text).len());
+        // With no CR that stands alone they are the lines of the standard library.
+        if !text.replace("\r\n", "").contains('\r') {
+            assert!(lines.iter().map(|l| l.strip_suffix('\n').map_or(l, |l| l.strip_suffix('\r').unwrap_or(l))).eq(text.lines()), "{text:?}");
+        }
+        for (k, at) in line_starts(&text).into_iter().enumerate() {
+            assert_eq!((lines.offset(k), lines.index(at), lines.floor(at)), (Some(at), k, at));
+        }
+    }
+    for text in ["", "\n", "\r", "\r\n", "a", &"\r".repeat(64), &"\r\n".repeat(64), &format!("{}\r\n", "x".repeat(63)), &format!("{}\r", "x".repeat(127))] {
+        assert!(zwj::lines(text).offsets().eq(line_starts(text)), "{text:?}");
+    }
+}
