@@ -395,6 +395,69 @@ fn corpus_agrees_with_unicode_segmentation() {
     }
 }
 
+/// A long text of paragraphs, each over a few classes of `pool`: of a class
+/// one code point, three or forty, alone or in runs, the same one over or
+/// others of its class; and between paragraphs now and then a run of plain
+/// text. Long, so that the scout has runs of chunks to take and stretches
+/// to leave between them; in runs, so that a scan crosses chunks.
+fn random_paragraphs(k: &Kernel, pool: &[Sym], seed: u64, bytes: usize) -> String {
+    let mut rnd = xorshift(seed);
+    let of = |s: Sym| -> Vec<char> { (0..0x110000u32).filter_map(char::from_u32).filter(|&c| k.p[c as usize] == s).collect() };
+    let all: Vec<Vec<char>> = pool.iter().map(|&s| of(s)).collect();
+    let mut text = String::with_capacity(bytes + 4096);
+    while text.len() < bytes {
+        // The classes of the paragraph, and of each the code points it is written with.
+        let alpha: Vec<(usize, Vec<char>)> = (0..1 + rnd(6)).map(|_| {
+            let c = rnd(pool.len() as u64) as usize;
+            (c, (0..[1, 3, 40][rnd(3) as usize]).map(|_| all[c][rnd(all[c].len() as u64) as usize]).collect())
+        }).collect();
+        for _ in 0..20 + rnd(380) {
+            let few;
+            let from: &[char] = if rnd(5) != 0 { few = &alpha[rnd(alpha.len() as u64) as usize].1; few } else { &all[rnd(pool.len() as u64) as usize] };
+            let n = 1 + if rnd(5) == 0 { rnd(90) } else { 0 };
+            let one = from[rnd(from.len() as u64) as usize];
+            let same = rnd(2) == 0;
+            for _ in 0..n { text.push(if same { one } else { from[rnd(from.len() as u64) as usize] }); }
+        }
+        if rnd(3) == 0 {
+            let plain = ["a", "x y z ", "\n", "\r\n", "中"][rnd(5) as usize];
+            for _ in 0..[1, 5, 70, 300][rnd(4) as usize] { text.push_str(plain); }
+        }
+    }
+    text
+}
+
+/// Random texts, long ones, against `unicode-segmentation`: every class;
+/// the classes the scout may take a chunk of; what an emoji is spelled
+/// with; the scripts with conjuncts; and conjuncts among flags, of which
+/// there are more texts: a stretch entered after a linker that is a letter
+/// came up in one of forty.
+#[test]
+fn random_texts_agree_with_unicode_segmentation() {
+    let Some(k) = kernel() else { return };
+    let every = classes(&k.p);
+    let calm: Vec<Sym> = every.iter().copied().filter(|s| !matches!(s.gcb, "Prepend" | "L" | "V" | "T" | "LV" | "LVT" | "Control" | "CR" | "LF")).collect();
+    let pick = |f: &dyn Fn(&Sym) -> bool| -> Vec<Sym> { calm.iter().copied().filter(f).collect() };
+    let pools = [
+        ("every class", 2, every.clone()),
+        ("calm", 2, calm.clone()),
+        ("emoji", 2, pick(&|s| matches!(s.gcb, "Regional_Indicator" | "ZWJ" | "Extend" | "Other"))),
+        ("conjuncts", 2, pick(&|s| s.incb != "None" || matches!(s.gcb, "SpacingMark" | "Other"))),
+        ("conjuncts and flags", 24, pick(&|s| s.incb != "None" || s.pict || s.gcb == "Regional_Indicator")),
+    ];
+    for (n, (name, texts, pool)) in pools.iter().enumerate() {
+        for round in 0..*texts {
+            let text = random_paragraphs(&k, pool, 0x9E37_79B9_7F4A_7C15 ^ (16 * n as u64 + round + 1), 3 << 20);
+            let theirs: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+            for (way, ours) in [("leveled", leveled_starts(&k, &text)), ("fused", fused_starts(&k, &text))] {
+                let first = ours.iter().zip(&theirs).find(|(a, b)| a != b).map(|(a, b)| *a.min(b));
+                let around = |i: usize| text[text.floor_char_boundary(i.saturating_sub(24))..text.ceil_char_boundary((i + 8).min(text.len()))].chars().map(|c| format!("{:04X}", c as u32)).collect::<Vec<_>>().join(" ");
+                assert!(ours == theirs, "{name}, text {round}, {way}: {} clusters, theirs {}; first apart at byte {first:?}, around it {}", ours.len(), theirs.len(), first.map_or(String::new(), around));
+            }
+        }
+    }
+}
+
 /// Emoji as they are spelled, between words, at every offset of a chunk and
 /// over the end of a word of chunks: the scout takes the chunks, and what
 /// it says of them is what the machine says. The sequences are the cases
