@@ -231,7 +231,8 @@ fn scout_takes_no_code_point_that_joins() {
     for c in (0..0x110000).filter_map(char::from_u32) {
         let cp = c as usize;
         let class = k.t.rows[k.t.block_row[cp >> 6] as usize][cp & 63] as usize;
-        let calm = always[class] || marks[class] || k.t.names[class] == "Extend 0 Linker";
+        // Alone between letters a joiner is a mark and a regional indicator a letter.
+        let calm = always[class] || marks[class] || k.t.names[class] == "Extend 0 Linker" || k.t.names[class].starts_with("ZWJ ") || k.t.names[class].starts_with("Regional_Indicator ");
         let p = plain(c);
         assert!(calm || !p, "U+{cp:04X} joins and the scout took it");
         taken += (calm && p) as usize;
@@ -359,4 +360,69 @@ fn corpus_agrees_with_unicode_segmentation() {
         assert_eq!(ours.len(), theirs.len(), "{}: clusters", f.display());
         assert!(ours == theirs, "{}: first difference at byte {:?}", f.display(), ours.iter().zip(&theirs).find(|(a, b)| a != b));
     }
+}
+
+/// Emoji as they are spelled, between words, at every offset of a chunk and
+/// over the end of a word of chunks: the scout takes the chunks, and what
+/// it says of them is what the machine says. The sequences are the cases
+/// of its third loop: a joiner between pictographs the lookup has and ones
+/// it has not, Extend of each kind before a joiner, what is no pictograph
+/// on either side, flags in runs of every parity, keycaps, tags, a mark
+/// after a control, and a text of another script around them.
+#[test]
+fn scout_takes_emoji() {
+    let Some(k) = kernel() else { return };
+    let seqs = [
+        "👩\u{200D}🚀", "👨🏽\u{200D}❤\u{FE0F}\u{200D}💋\u{200D}👨🏻", "🏃\u{200D}♀\u{FE0F}", "🙂\u{200D}↔\u{FE0F}", "🏳\u{FE0F}\u{200D}🌈", "🐦\u{200D}⬛",
+        "©\u{200D}®", "〰\u{200D}㊗", "a\u{200D}👩", "👩\u{200D}a", "👩\u{200D}\u{200D}👩", "\u{200D}👩", "👩\u{301}\u{200D}👩", "👩\u{FE0F}🏽\u{20E3}\u{200D}👩",
+        "👩\u{E0067}\u{200D}👩", "я\u{200D}👩", "👩\u{200D}я", "🇨🇿", "🇨🇿🇩", "🇨🇿🇩🇪", "🇨\u{200D}🇿", "🇨\u{FE0F}🇿", "🇨🇿🇩🇪🇫🇷🇬🇧🇮", "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        "1\u{FE0F}\u{20E3}", "#\u{20E3}", "\n\u{200D}👩", "\u{85}\u{FE0F}", "🆎", "🇥", "🏼", "ก\u{E34}\u{200D}👩", "한\u{200D}👩", "👩\u{200D}中",
+        // A spacing mark is no Extend; and runs longer than a chunk, of flags, of Extend and of joiners.
+        "👩\u{E33}\u{200D}👩", "🇨🇿🇩🇪🇫🇷🇬🇧🇮🇹🇯🇵🇰🇷🇱🇹🇲🇽🇳🇱🇵", "👩\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{FE0F}\u{200D}👩",
+        "👩\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}👩",
+    ];
+    let mut rnd = xorshift(11);
+    let (mut taken, mut chunks) = (0, 0);
+    for round in 0..600 {
+        // Words short enough that most chunks hold an emoji, long enough that some do not.
+        let mut text = "x".repeat(round % 67);
+        while text.len() < 64 * 130 {
+            for _ in 0..1 + rnd(3) { text.push_str(seqs[rnd(seqs.len() as u64) as usize]); }
+            text.push_str(&"word ".repeat(rnd(4) as usize)[..]);
+            if rnd(5) == 0 { text.push_str("слово "); }
+        }
+        let want = machine_starts(&k.p, &text);
+        assert_eq!(leveled_starts(&k, &text), want, "round {round}");
+        // The scout alone, a word of chunks a call as the driver calls it and all in one.
+        let n = text.len().div_ceil(64);
+        let (mut b, mut one) = (bufs(&text), bufs(&text));
+        unsafe { zwj::scout::scout(&k.pl, &one.buf, text.len(), 0, n, &mut one.bounds, &mut one.plain) };
+        for w in 0..n.div_ceil(64) { unsafe { zwj::scout::scout(&k.pl, &b.buf, text.len(), 64 * w, (64 * w + 64).min(n), &mut b.bounds, &mut b.plain) }; }
+        assert!(b.bounds == one.bounds && b.plain == one.plain, "round {round}");
+        for c in 1..n {
+            if b.plain[c / 64] >> (c % 64) & 1 == 0 || b.plain[(c - 1) / 64] >> ((c - 1) % 64) & 1 == 0 { continue; }
+            let mut m = 0u64;
+            for &i in want.iter().filter(|&&i| i / 64 == c) { m |= 1 << (i % 64); }
+            assert_eq!(b.bounds[c], m, "round {round}, chunk {c}: {:?}", &text[text.floor_char_boundary(64 * c - 8)..text.ceil_char_boundary((64 * c + 72).min(text.len()))]);
+            taken += 1;
+        }
+        chunks += n;
+    }
+    assert!(10 * taken > 9 * chunks, "{taken} of {chunks}");
+    // A joiner that ends a word of chunks, before a chunk that is plain without the third
+    // loop: the loop is called for the word all the same.
+    for a in 0..3 {
+        let text = format!("{}👩\u{200D}🚀{}", "x".repeat(64 * 64 + a - 7), " word".repeat(40));
+        let (n, mut b) = (text.len().div_ceil(64), bufs(&text));
+        for w in 0..n.div_ceil(64) { unsafe { zwj::scout::scout(&k.pl, &b.buf, text.len(), 64 * w, (64 * w + 64).min(n), &mut b.bounds, &mut b.plain) }; }
+        assert!(b.plain[0] >> 63 == 1 && b.plain[1] & 1 == 1 && b.bounds[64] >> a & 1 == 0, "{a}");
+        assert_eq!(leveled_starts(&k, &text), machine_starts(&k.p, &text), "{a}");
+    }
+    // A conjunct open into a chunk with an emoji in it: the third loop does not know of
+    // conjuncts, and the chunk is not its to take.
+    let text = format!("{}क\u{94D}क 👩\u{200D}🚀{}", "x".repeat(64 * 3 - 6), " word".repeat(40));
+    let mut b = bufs(&text);
+    unsafe { zwj::scout::scout(&k.pl, &b.buf, text.len(), 0, text.len().div_ceil(64), &mut b.bounds, &mut b.plain) };
+    assert_eq!(b.plain[0] & 0b11111, 0b10111, "{:b}", b.plain[0]);
+    assert_eq!(leveled_starts(&k, &text), machine_starts(&k.p, &text));
 }
