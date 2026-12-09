@@ -108,6 +108,11 @@ fn main() {
             let same = unsafe { leveled(&t, &q, &pl, &new, &mut nb, &mut st, &mut cache, &mut 0) } == new.graphemes(true).count();
             let sc = best(n, || unsafe { zwj::scout::scout(&pl, black_box(&nb.buf), n, 0, n.div_ceil(64), &mut nb.bounds, &mut nb.plain) });
             let xu = best(n, || { black_box(xutf::graphemes_str(black_box(&new)).count()); });
+            let (kt, resets) = (zwj::kernel::Tables::from_classes(&t), zwj::clusters::resets(&t.names));
+            let dr = best(n, || { black_box(unsafe { zwj::pipeline::direct(&t, &q, &kt, &resets, black_box(&new), &mut nb, &mut st, &mut cache, &mut 0) }); });
+            let mut dsegs = 0;
+            let same_d = unsafe { zwj::pipeline::direct(&t, &q, &kt, &resets, &new, &mut nb, &mut st, &mut cache, &mut dsegs) } == new.graphemes(true).count();
+            println!("{name:>6}: on a new text: direct {dr:.2} GB/s, stretches {dsegs}; clusters as unicode-segmentation: {same_d}");
             println!("{name:>6}: on a new text: leveled {lv:.2} GB/s, scout alone {sc:.1} GB/s, xutf {xu:.2} GB/s, {:.1}x; clusters as unicode-segmentation: {same}", lv / xu);
         }
         let (tx, nx) = bench(reps, || xutf::graphemes_str(black_box(&text)).count());

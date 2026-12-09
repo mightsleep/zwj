@@ -81,8 +81,9 @@ pub fn breaks<I: Isa>(cpu: I, q: &Classes, cps: &[u8], n: usize, brk: &mut [u64]
     let (before, after, sets) = (I::U8x64::load(cpu, &q.before), I::U8x64::load(cpu, &q.after), I::U8x64::load(cpu, &q.sets));
     let zero = I::U8x64::zero(cpu);
     let mut left_before = I::U8x64::splat(cpu, q.before[*prev as usize]);
-    // A text can be entered after a pictograph: the one scan that reads the class before.
-    let mut k = Carry { pict: q.sets[*prev as usize] & PICT != 0, ..Carry::default() };
+    // A text can be entered after a pictograph, or after a linker that is no mark: the two scans
+    // that read the class before.
+    let mut k = Carry { pict: q.sets[*prev as usize] & PICT != 0, lnk: q.sets[*prev as usize] & LNK != 0, ..Carry::default() };
     for (i, out) in brk.iter_mut().enumerate().take(n.div_ceil(64)) {
         let valid = if n - 64 * i >= 64 { !0u64 } else { (1u64 << (n - 64 * i)) - 1 };
         let cls = I::U8x64::load(cpu, &cps[64 * i..64 * i + 64]);

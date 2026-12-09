@@ -176,7 +176,7 @@ fn threads_share_a_segmenter() {
             scope.spawn(move || {
                 let want: Vec<usize> = text.grapheme_indices(true).map(|g| g.0).collect();
                 for round in 0..300 {
-                    let part = &text[..text.floor_char_boundary(text.len() - 37 * round)];
+                    let part = &text[..text.floor_char_boundary(text.len().saturating_sub(37 * round))];
                     assert!(s.clusters(part).offsets().eq(want.iter().copied().take_while(|&i| i < part.len())));
                 }
             });

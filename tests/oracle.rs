@@ -87,7 +87,7 @@ fn formula_agrees_with_the_machine() {
 
 // The passes.
 
-struct Kernel { p: Vec<Sym>, t: Tables, q: Pass2, ascii: [u8; 128], pl: zwj::scout::Plain }
+struct Kernel { p: Vec<Sym>, t: Tables, q: Pass2, ascii: [u8; 128], pl: zwj::scout::Plain, k: zwj::kernel::Tables, resets: Vec<bool> }
 
 /// None, and a line on stderr, where the passes cannot run.
 fn kernel() -> Option<Kernel> {
@@ -99,7 +99,8 @@ fn kernel() -> Option<Kernel> {
     let q = pass2_tables(&t, &words(&t));
     let ascii = core::array::from_fn(|c| t.rows[t.block_row[c >> 6] as usize][c & 63]);
     let pl = zwj::scout::plain(&t);
-    Some(Kernel { p, t, q, ascii, pl })
+    let (k, resets) = (zwj::kernel::Tables::new(&p), zwj::clusters::resets(&t.names));
+    Some(Kernel { p, t, q, ascii, pl, k, resets })
 }
 
 fn offsets(bounds: &[u64]) -> Vec<usize> {
@@ -117,6 +118,7 @@ fn starts(k: &Kernel, text: &str) -> Vec<usize> {
         assert_eq!(offsets(&b.bounds), three, "segmented (runs {runs}), {} bytes", text.len());
     }
     assert_eq!(leveled_starts(k, text), three, "leveled, {} bytes", text.len());
+    assert_eq!(direct_starts(k, text), three, "direct, {} bytes", text.len());
     three
 }
 
@@ -124,6 +126,13 @@ fn starts(k: &Kernel, text: &str) -> Vec<usize> {
 fn three_passes(k: &Kernel, text: &str) -> Vec<usize> {
     let mut b = bufs(text);
     pipeline(&k.t, &k.q, text, &mut b, &mut Stats::default());
+    offsets(&b.bounds)
+}
+
+/// Cluster starts by the kernel and the three passes on what it leaves.
+fn direct_starts(k: &Kernel, text: &str) -> Vec<usize> {
+    let mut b = bufs(text);
+    unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
     offsets(&b.bounds)
 }
 
@@ -449,7 +458,7 @@ fn random_texts_agree_with_unicode_segmentation() {
         for round in 0..*texts {
             let text = random_paragraphs(&k, pool, 0x9E37_79B9_7F4A_7C15 ^ (16 * n as u64 + round + 1), 3 << 20);
             let theirs: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
-            for (way, ours) in [("leveled", leveled_starts(&k, &text)), ("fused", fused_starts(&k, &text))] {
+            for (way, ours) in [("leveled", leveled_starts(&k, &text)), ("fused", fused_starts(&k, &text)), ("direct", direct_starts(&k, &text))] {
                 let first = ours.iter().zip(&theirs).find(|(a, b)| a != b).map(|(a, b)| *a.min(b));
                 let around = |i: usize| text[text.floor_char_boundary(i.saturating_sub(24))..text.ceil_char_boundary((i + 8).min(text.len()))].chars().map(|c| format!("{:04X}", c as u32)).collect::<Vec<_>>().join(" ");
                 assert!(ours == theirs, "{name}, text {round}, {way}: {} clusters, theirs {}; first apart at byte {first:?}, around it {}", ours.len(), theirs.len(), first.map_or(String::new(), around));

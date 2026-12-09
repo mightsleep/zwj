@@ -10,8 +10,7 @@
 //! lets a whole text be passed where it lies and not from a copy.
 
 use crate::classify::{Cache, Stats, Tables};
-use crate::pipeline::{AFTER, BEFORE, Bufs, Pass2, leveled_on, pass2_tables, words};
-use crate::scout::{plain, Plain};
+use crate::pipeline::{AFTER, BEFORE, Bufs, Pass2, direct_on, pass2_tables, words};
 use crate::pieces::Pieces;
 use crate::ucd::{GCBS, INCBS, START, Sym, intern, step};
 use core::ops::Range;
@@ -22,7 +21,7 @@ use hakmem::Words;
 pub struct Segmenter {
     t: Tables,
     q: Pass2,
-    pl: Plain,
+    k: crate::kernel::Tables,
     /// Per class id: the state after a code point of the class is one,
     /// whatever the state before it.
     resets: Vec<bool>,
@@ -38,7 +37,7 @@ const KEEP: usize = 1 << 22;
 
 /// The classes that forget: worked out from the machine, over every state
 /// it can be in, not written down.
-fn resets(names: &[String]) -> Vec<bool> {
+pub fn resets(names: &[String]) -> Vec<bool> {
     let syms: Vec<Sym> = names
         .iter()
         .map(|line| {
@@ -71,8 +70,8 @@ impl Segmenter {
             && is_x86_feature_detected!("avx512bitalg")
             && is_x86_feature_detected!("bmi2");
         have.then(|| {
-            let (q, pl, resets) = (pass2_tables(&t, &words(&t)), plain(&t), resets(&t.names));
-            Segmenter { t, q, pl, resets, copy_below: 1 << 14, kept: Mutex::new(Bufs::default()) }
+            let (q, k, resets) = (pass2_tables(&t, &words(&t)), crate::kernel::Tables::from_classes(&t), resets(&t.names));
+            Segmenter { t, q, k, resets, copy_below: 1 << 14, kept: Mutex::new(Bufs::default()) }
         })
     }
 
@@ -108,11 +107,11 @@ impl Segmenter {
         self.t.rows[self.t.block_row[c as usize >> 6] as usize][c as usize & 63] as usize
     }
 
-    /// The pass over a text in `buf`, as `leveled_on` wants it.
+    /// The pass over a text in `buf`, as `direct_on` wants it.
     fn pass(&self, text: &str, buf: &[u8], b: &mut Bufs) {
         let (mut st, mut segs) = (Stats::default(), 0);
         // SAFETY: `new` saw the features the passes are compiled for.
-        unsafe { leveled_on(&self.t, &self.q, &self.pl, text, buf, b, &mut st, &mut Cache::new(), &mut segs) };
+        unsafe { direct_on(&self.t, &self.q, &self.k, &self.resets, text, buf, b, &mut st, &mut Cache::new(), &mut segs) };
     }
 
     /// A bit at every byte of `text` where a cluster starts, from a copy of it.
