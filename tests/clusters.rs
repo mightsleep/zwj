@@ -96,3 +96,42 @@ fn lines_start_after_their_ends() {
         assert!(zwj::lines(text).offsets().eq(line_starts(text)), "{text:?}");
     }
 }
+
+/// A part of a text has the clusters the whole has, from a pass that starts
+/// near the part: every text of the tests above, and runs of what the rules
+/// remember through, at ranges of every kind.
+#[test]
+fn a_part_has_the_clusters_of_the_whole() {
+    let Some(s) = segmenter() else { return };
+    let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "क\u{94D}\u{200D}\u{93C}ष", "한", "ᄀ", "\r\n", "\r", "สวัสดี", "\u{301}", "\u{200D}", "1\u{FE0F}\u{20E3}", "中文", "🇩", "\u{600}", "❤\u{FE0F}", "🧑\u{200D}"];
+    let mut seed = 11u64;
+    let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n) as usize };
+    let mut texts: Vec<String> = ["", "a", "\u{301}", "🇨🇿🇩"].map(String::from).to_vec();
+    texts.extend([format!("ab{}c", "🇨".repeat(301)), format!("👩{}\u{200D}🚀", "\u{301}".repeat(200)), format!("क{}\u{94D}{}ष", "\u{93C}".repeat(90), "\u{200D}".repeat(90)), "\u{600}".repeat(150) + "a"]);
+    for len in [40, 300, 3000, 9000] {
+        for _ in 0..12 {
+            let mut text = String::new();
+            // Mostly a few kinds, so that runs of one kind get long.
+            let few: Vec<usize> = (0..3).map(|_| rnd(parts.len() as u64)).collect();
+            while text.len() < len { text.push_str(parts[if rnd(4) == 0 { rnd(parts.len() as u64) } else { few[rnd(3)] }]); }
+            texts.push(text);
+        }
+    }
+    texts.extend(std::fs::read_dir("corpus").into_iter().flatten().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()));
+    let mut asked = 0;
+    for text in &texts {
+        let whole = s.clusters(text);
+        let n = text.len();
+        let mut ranges: Vec<(usize, usize)> = (0..=n.min(70)).flat_map(|a| [(a, a), (a, (a + 1).min(n)), (a, (a + 67).min(n)), (a, n)]).collect();
+        ranges.extend((0..400).map(|_| { let a = rnd(n as u64 + 1); let most = [1, 8, 200, 5000][rnd(4)]; (a, (a + rnd(most)).min(n)) }));
+        for (a, b) in ranges {
+            let (start, part) = s.clusters_in(text, a..b);
+            let end = start + part.text().len();
+            assert_eq!((start, end), (whole.floor(a), whole.ceil(b).max(whole.floor(a))), "{a}..{b} of {n} bytes");
+            assert!(std::ptr::eq(part.text(), &text[start..end]));
+            assert!(part.offsets().map(|i| i + start).eq(whole.offsets().skip_while(|&i| i < start).take_while(|&i| i < end)), "{a}..{b} of {n} bytes");
+            asked += 1;
+        }
+    }
+    assert!(asked > 20_000);
+}
