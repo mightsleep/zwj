@@ -44,7 +44,7 @@ pub unsafe fn pass2(w: &Words, cps: &[u8], n: usize, brk: &mut [u64]) {
     }
 }
 
-pub struct Bufs { pub buf: Vec<u8>, pub cps: Vec<u8>, pub starts: Vec<u64>, pub brk: Vec<u64>, pub bounds: Vec<u64> }
+pub struct Bufs { pub buf: Vec<u8>, pub cps: Vec<u8>, pub starts: Vec<u64>, pub brk: Vec<u64>, pub bounds: Vec<u64>, pub plain: Vec<u64>, pub fast: Vec<u64> }
 
 pub fn bufs(text: &str) -> Bufs {
     let len = text.len();
@@ -52,7 +52,7 @@ pub fn bufs(text: &str) -> Bufs {
     buf.extend_from_slice(text.as_bytes());
     buf.extend_from_slice(&[0u8; 128]);
     let chunks = len.div_ceil(64);
-    Bufs { buf, cps: vec![0; len + 128], starts: vec![0; chunks], brk: vec![0; len / 64 + 3], bounds: vec![0; chunks] }
+    Bufs { buf, cps: vec![0; len + 128], starts: vec![0; chunks], brk: vec![0; len / 64 + 3], bounds: vec![0; chunks], plain: vec![0; chunks / 64 + 1], fast: vec![0; chunks / 64 + 1] }
 }
 
 pub fn pipeline(t: &Tables, q: &Pass2, text: &str, b: &mut Bufs, st: &mut Stats) -> usize {
@@ -313,3 +313,71 @@ pub unsafe fn segmented(t: &Tables, q: &Pass2, ascii_cls: &[u8; 128], text: &str
     }
 }
 
+
+/// The first index from `from` up whose bit is `want`, or `end`.
+fn find(w: &[u64], from: usize, end: usize, want: bool) -> usize {
+    let mut i = from;
+    while i < end {
+        let x = (if want { w[i / 64] } else { !w[i / 64] }) >> (i % 64);
+        if x != 0 { return (i + x.trailing_zeros() as usize).min(end); }
+        i = (i / 64 + 1) * 64;
+    }
+    end
+}
+
+/// Levels: the scout writes the code point starts of every chunk and says
+/// which chunks hold only classes that always break. A chunk like that
+/// after another like that is done. The stretches between go through the
+/// three passes; a run of fewer than four done chunks stays in its stretch,
+/// which costs less than leaving it. A stretch is entered with the class of
+/// the code point before it and nothing else: that one breaks always too.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512bitalg,bmi2,bmi1,popcnt,lzcnt")]
+pub unsafe fn leveled(t: &Tables, q: &Pass2, pl: &crate::scout::Plain, rows: &mut crate::scout::Rows, text: &str, b: &mut Bufs, st: &mut Stats, cache: &mut Cache, segs: &mut u64) -> usize {
+    unsafe {
+        let cpu = hakmem::isa::X86V4::detect().expect("x86-64-v4");
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let chunks = len.div_ceil(64);
+        // A word of chunks at a time. Where the scout finds little, it is not asked
+        // about the next word, then the next two, up to eight: a text with nothing
+        // plain in it pays for a ninth of the scouting.
+        let (mut skip, mut wait) = (0usize, 0usize);
+        for w in 0..chunks.div_ceil(64) {
+            if wait > 0 { wait -= 1; b.plain[w] = 0; continue; }
+            crate::scout::scout(t, pl, rows, &b.buf, len, 64 * w, (64 * w + 64).min(chunks), &mut b.bounds, &mut b.plain);
+            if b.plain[w].count_ones() < 16 { skip = (2 * skip).clamp(1, 8); wait = skip; } else { skip = 0; }
+        }
+        let mut before = true;
+        for (f, &p) in b.fast.iter_mut().zip(&b.plain).take(chunks.div_ceil(64)) {
+            *f = p & ((p << 1) | before as u64);
+            before = p >> 63 == 1;
+        }
+        let cont = |i: usize| (bytes[i] as i8) < -64;
+        let (mut from, mut c) = (0, 0);
+        loop {
+            // The next run of done chunks long enough to leave the stretch for.
+            let run = find(&b.fast, c, chunks, true);
+            let run_end = find(&b.fast, run, chunks, false);
+            if run < chunks && run_end - run < 4 { c = run_end; continue; }
+            if from < run {
+                *segs += 1;
+                let (start, end) = (64 * from, (64 * run).min(len));
+                // A code point that starts in the stretch ends in it for the classes.
+                let over = (end..len).take_while(|&i| cont(i)).count();
+                let mut s = Compress { cps: &mut b.cps, starts: &mut b.starts[from..], n: 0 };
+                simd_cached(t, &b.buf[start..], end + over - start, &mut s, st, cache);
+                let n = s.n;
+                // One that ends in it and started before is the class before, not a class of it.
+                let (skip, mut prev) = if from == 0 { (0, SOT) } else if cont(start) { (1, b.cps[0]) } else {
+                    let cp = text[..start].chars().next_back().unwrap() as usize;
+                    (0, t.rows[t.block_row[cp >> 6] as usize][cp & 63])
+                };
+                masks::breaks(cpu, &q.m, &b.cps[skip..], n - skip, &mut b.brk, &mut 0, &mut prev);
+                deposit(cpu, &b.brk, &b.starts[from..run], &mut b.bounds[from..run]);
+            }
+            if run == chunks { break; }
+            (from, c) = (run_end, run_end);
+        }
+        b.bounds[..chunks].iter().map(|x| x.count_ones() as usize).sum()
+    }
+}

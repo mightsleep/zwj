@@ -115,7 +115,16 @@ fn starts(k: &Kernel, text: &str) -> Vec<usize> {
         unsafe { segmented(&k.t, &k.q, &k.ascii, text, &mut b, &mut st, &mut Cache::new(), &mut 0, runs) };
         assert_eq!(offsets(&b.bounds), three, "segmented (runs {runs}), {} bytes", text.len());
     }
+    assert_eq!(leveled_starts(k, text), three, "leveled, {} bytes", text.len());
     three
+}
+
+/// Cluster starts by the scout and the three passes on what it leaves.
+fn leveled_starts(k: &Kernel, text: &str) -> Vec<usize> {
+    let mut b = bufs(text);
+    let pl = zwj::scout::plain(&k.t);
+    unsafe { zwj::pipeline::leveled(&k.t, &k.q, &pl, &mut zwj::scout::Rows::new(), text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
+    offsets(&b.bounds)
 }
 
 /// Cluster starts by the passes fused into one.
@@ -188,6 +197,28 @@ fn passes_agree_with_the_machine() {
     for it in 0..20_000 {
         let text = random_text(&syms, &of, &mut rnd, if it % 10 == 0 { 3000 } else { 200 });
         assert_eq!(starts(&k, &text), machine_starts(&k.p, &text), "string {it}: {:04X?}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
+    }
+}
+
+/// Long stretches the scout takes, of every UTF-8 length and with the line
+/// ends in them, and between them short ones of anything: every way into a
+/// stretch and out of it, at every byte of a chunk.
+#[test]
+fn levels_agree_with_the_machine() {
+    let Some(k) = kernel() else { return };
+    let (syms, of) = (classes(&k.p), samples(&k));
+    let plain: Vec<char> = "a z\n\r.é©яд、中あア한😀🙂\u{20000}".chars().collect();
+    let mut rnd = xorshift(0x8EBC_6AF0_9C88_C6E3);
+    for it in 0..3_000 {
+        let mut text = String::new();
+        for _ in 0..1 + rnd(6) {
+            let one = plain[rnd(plain.len() as u64) as usize];
+            let mixed = rnd(3) == 0;
+            for _ in 0..rnd(700) { text.push(if mixed { plain[rnd(plain.len() as u64) as usize] } else { one }); }
+            let burst = 1 + rnd(40);
+            text.push_str(&random_text(&syms, &of, &mut rnd, burst));
+        }
+        assert_eq!(leveled_starts(&k, &text), machine_starts(&k.p, &text), "string {it}: {:04X?}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
     }
 }
 
