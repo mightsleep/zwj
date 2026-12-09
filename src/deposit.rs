@@ -1,26 +1,17 @@
 //! The third pass: the breaks, one bit a code point, go back onto the
 //! bytes, each onto the first byte of its code point. One PDEP a chunk.
 
+use hakmem::Words;
 use hakmem::isa::Isa;
-
-/// The 64 bits of a bit stream from position `pos`. Reads the word after
-/// the one `pos` is in unless `pos` is a multiple of 64.
-#[inline(always)]
-fn window(words: &[u64], pos: usize) -> u64 {
-    let (q, r) = (pos / 64, pos % 64);
-    if r == 0 { words[q] } else { words[q] >> r | words[q + 1] << (64 - r) }
-}
 
 /// `bounds[c]` gets a bit at every byte of chunk `c` that starts a
 /// cluster: the next `starts[c].count_ones()` bits of `breaks`, deposited
 /// under `starts[c]`, the code point starts of the chunk.
-///
-/// `breaks` has a word to spare after the last bit that is read.
 #[inline(always)]
 pub fn deposit<I: Isa>(cpu: I, breaks: &[u64], starts: &[u64], bounds: &mut [u64]) {
     let mut pos = 0;
     for (b, &s) in bounds.iter_mut().zip(starts) {
-        *b = cpu.pdep(window(breaks, pos), s);
+        *b = cpu.pdep(breaks.window(pos), s);
         pos += s.count_ones() as usize;
     }
 }

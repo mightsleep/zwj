@@ -12,7 +12,6 @@
 use hakmem::Lanes;
 use hakmem::isa::Isa;
 
-use crate::rules::second_of_pair;
 use hakmem::Bits;
 
 /// The class before the first code point of a text.
@@ -60,10 +59,10 @@ pub fn classes(names: &[String]) -> Classes {
 
 /// What a word hands the next.
 #[derive(Default)]
-struct Carry { ri: bool, pict: bool, lnk: bool, emo: bool, c_ri: bool, c_emo: bool, c_lnk: bool }
+struct Carry { ri: bool, pict: bool, lnk: bool, emo: bool, c_emo: bool, c_lnk: bool }
 
 impl Carry {
-    fn any(&self) -> bool { self.ri | self.pict | self.lnk | self.emo | self.c_ri | self.c_emo | self.c_lnk }
+    fn any(&self) -> bool { self.ri | self.pict | self.lnk | self.emo | self.c_emo | self.c_lnk }
 }
 
 /// The lanes of `v` with every bit of `bits` set.
@@ -99,7 +98,7 @@ pub fn breaks<I: Isa>(cpu: I, q: &Classes, cps: &[u8], n: usize, brk: &mut [u64]
         }
         let set = |bits: u8| plane(s, bits) & valid;
         // No RI or Pict in the word and none carried in: only the conjunct scan is live.
-        if !(k.ri | k.pict | k.emo | k.c_ri | k.c_emo) && plane_any(s, RI | PICT) & valid == 0 {
+        if !(k.ri | k.pict | k.emo | k.c_emo) && plane_any(s, RI | PICT) & valid == 0 {
             let lnk_land = set(LNK).delay(&mut k.lnk).scan_thru(set(IEXT), &mut k.c_lnk);
             *out = !(pnb | (lnk_land & set(CONS)));
             continue;
@@ -107,7 +106,7 @@ pub fn breaks<I: Isa>(cpu: I, q: &Classes, cps: &[u8], n: usize, brk: &mut [u64]
         let (ri, pict, ext) = (set(RI), set(PICT), set(EXT));
         let emo_z = pict.delay(&mut k.pict).scan_thru(ext, &mut k.c_emo) & set(ZWJ);
         let lnk_land = set(LNK).delay(&mut k.lnk).scan_thru(set(IEXT), &mut k.c_lnk);
-        *out = !(pnb | (lnk_land & set(CONS)) | (emo_z.delay(&mut k.emo) & pict) | second_of_pair(ri, &mut k.ri, &mut k.c_ri));
+        *out = !(pnb | (lnk_land & set(CONS)) | (emo_z.delay(&mut k.emo) & pict) | ri.odd_in_runs(&mut k.ri));
     }
     if n > 0 { *prev = cps[n - 1]; }
 }
