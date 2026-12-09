@@ -1,0 +1,17 @@
+[package]
+name = "zwj"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Grapheme cluster boundaries (UAX #29) as bitstreams. A prototype."
+license = "MIT OR Apache-2.0"
+
+# The prototype's incumbents and oracles. They become dev-dependencies
+# once there is a library to depend on them from its benches.
+[dependencies]
+xutf = "1.6.0"
+unicode-segmentation = "1.13.3"
+fast-grapheme-segmenter = "0.1.1"
+finl_unicode = "1.5.0"
+icu_segmenter = "2.3.0"
+bstr = "1.13.1"

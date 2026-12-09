@@ -1,0 +1,40 @@
+UAX29 grapheme breaks, Unicode 18 (19 input classes)
+13
+# LF
+LF: 0 0 0 0 0 0 0 0 0 0 0 0 0
+# Control
+Control: 0 0 0 0 0 0 0 0 0 0 0 0 0
+# CR
+CR: 1 1 1 1 1 1 1 1 1 1 1 1 1
+# SpacingMark
+SpacingMark: 2 2 2 2 2 2 2 2 2 2 2 2 2
+# Other+Consonant
+OtherConsonant: 2 2 2 2 2 2 2 2 2 2 2 2 2
+# Other
+Other: 2 2 2 2 2 2 2 2 2 2 2 2 2
+# Extend
+Extend: 2 2 2 2 2 2 2 7 2 2 7 2 2
+# Extend+Extend
+ExtendExtend: 2 2 2 3 2 2 2 7 2 2 10 2 3
+# ZWJ+Extend
+ZWJExtend: 2 2 2 3 2 2 2 11 2 2 12 2 3
+# Other+Linker
+OtherLinker: 3 3 3 3 3 3 3 3 3 3 3 3 3
+# Extend+Linker
+ExtendLinker: 3 3 3 3 3 3 3 10 3 3 10 3 3
+# L
+L: 4 4 4 4 4 4 4 4 4 4 4 4 4
+# V
+V: 5 5 5 5 5 5 5 5 5 5 5 5 5
+# LV
+LV: 5 5 5 5 5 5 5 5 5 5 5 5 5
+# LVT
+LVT: 6 6 6 6 6 6 6 6 6 6 6 6 6
+# T
+T: 6 6 6 6 6 6 6 6 6 6 6 6 6
+# Other+Pict
+OtherPict: 7 7 7 7 7 7 7 7 7 7 7 7 7
+# Prepend
+Prepend: 8 8 8 8 8 8 8 8 8 8 8 8 8
+# Regional_Indicator
+RegionalIndicator: 9 9 9 9 9 9 9 9 9 2 9 9 9
