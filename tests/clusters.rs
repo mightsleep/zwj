@@ -1,0 +1,68 @@
+//! The questions asked of the bitmap, each against the answer worked out
+//! from the list of clusters `unicode-segmentation` gives for the same text.
+
+use unicode_segmentation::UnicodeSegmentation;
+use zwj::classify::Tables;
+use zwj::ucd::{props, table_bytes};
+use zwj::{Clusters, Segmenter};
+
+/// None, and a line on stderr, where the passes cannot run.
+fn segmenter() -> Option<Segmenter> {
+    let s = Segmenter::new(Tables::from_bytes(&table_bytes(&props())));
+    if s.is_none() { eprintln!("skipped: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); }
+    s
+}
+
+fn check(c: &Clusters, text: &str) {
+    let want: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+    let starts: Vec<usize> = want.iter().map(|w| w.0).chain([text.len()]).collect();
+    assert_eq!(c.count(), want.len());
+    assert_eq!(c.is_empty(), text.is_empty());
+    assert!(c.offsets().eq(want.iter().map(|w| w.0)));
+    assert!(c.iter().eq(want.iter().map(|w| w.1)));
+    for (k, &(at, s)) in want.iter().enumerate() {
+        assert_eq!((c.offset(k), c.get(k)), (Some(at), Some(s)), "cluster {k}");
+        assert_eq!(c.truncate(k), &text[..at]);
+    }
+    assert_eq!((c.offset(want.len()), c.offset(want.len() + 1), c.get(want.len())), (Some(text.len()), None, None));
+    assert_eq!((c.truncate(want.len()), c.truncate(usize::MAX)), (text, text));
+    // Every byte, a boundary or not, against a search of the list.
+    for at in 0..=text.len() {
+        let (below, above) = (starts.iter().rposition(|&s| s <= at).unwrap(), starts.iter().position(|&s| s >= at).unwrap());
+        assert_eq!(c.is_boundary(at), below == above, "byte {at}");
+        assert_eq!((c.floor(at), c.ceil(at)), (starts[below], starts[above]), "around {at}");
+        assert_eq!(c.next(at), starts.iter().copied().find(|&s| s > at), "next of {at}");
+        assert_eq!(c.prev(at), starts.iter().copied().rfind(|&s| s < at), "prev of {at}");
+        if at < text.len() { assert_eq!(c.index(at), below, "index of {at}"); }
+    }
+    assert!(!c.is_boundary(text.len() + 1));
+    for (a, b) in [(0, 0), (1, 3), (2, 2), (3, 1), (want.len(), want.len() + 5), (want.len() + 2, want.len() + 9)] {
+        let (a, b) = (a.min(starts.len() - 1), b.min(starts.len() - 1));
+        if a <= b { assert_eq!(c.slice(a..b), &text[starts[a]..starts[b]], "{a}..{b}"); }
+    }
+}
+
+#[test]
+fn bitmap_answers_as_the_list_of_clusters() {
+    let Some(s) = segmenter() else { return };
+    let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "\r\n", "สวัสดี", "\u{301}", "1\u{FE0F}\u{20E3}", "中文", "ё", "🇩"];
+    let mut seed = 7u64;
+    let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+    // Lengths on both sides of a word of the bitmap and of a kept count.
+    for len in [0, 1, 5, 63, 64, 65, 300, 511, 512, 513, 2000, 4096 + 37, 9000] {
+        let mut text = String::new();
+        while text.len() < len { text.push_str(parts[rnd(parts.len() as u64) as usize]); }
+        check(&s.clusters(&text), &text);
+    }
+    for text in ["", "a", "\u{301}", "🇨🇿🇩", &"x".repeat(1024), &"\u{301}".repeat(700), &"🇨".repeat(300)] { check(&s.clusters(text), text); }
+}
+
+#[test]
+fn corpus_answers_as_the_list_of_clusters() {
+    let Some(s) = segmenter() else { return };
+    for f in std::fs::read_dir("corpus").into_iter().flatten().map(|e| e.unwrap().path()) {
+        let text = std::fs::read_to_string(&f).unwrap();
+        let text = &text[..text.floor_char_boundary(40_000)];
+        check(&s.clusters(text), text);
+    }
+}
