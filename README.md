@@ -126,8 +126,9 @@ lines the same way.
 ./fetch-ucd.sh                      # UCD files into ucd/, not kept in the tree
 cargo run --release --bin zwj -- tables   # src/tables.bin, which the library is built with
 cargo run --release --bin zwj             # the machine, minimised, in the monoid analyser's format
-RUSTFLAGS="-C target-cpu=native" cargo run --release --bin pipeline -- corpus/*.txt
-LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin pipeline -- corpus/*.txt
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
+LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
+cargo fuzz run clusters           # any bytes, every way the library has against unicode-segmentation
 ```
 
 `corpus/` is not in the tree either: any UTF-8 text will do. The tests
