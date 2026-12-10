@@ -10,6 +10,8 @@ use zwj::{Clusters, Segmenter};
 #[test]
 fn the_tables_in_the_source_are_the_tables_of_the_ucd() {
     assert!(zwj::classify::BYTES == table_bytes(&props()), "the files of the UCD have moved under the tables: run the example `tables`");
+    #[cfg(target_arch = "x86_64")]
+    assert!(zwj::filter::BYTES[..] == zwj::kernel::Tables::from_classes(&Tables::from_bytes(zwj::classify::BYTES)).filter_bytes(), "run the example `tables`");
     let (major, minor, patch) = zwj::UNICODE_VERSION;
     let file = std::fs::read_to_string("ucd/GraphemeBreakProperty.txt").unwrap();
     assert_eq!(file.lines().next(), Some(format!("# GraphemeBreakProperty-{major}.{minor}.{patch}.txt").as_str()));

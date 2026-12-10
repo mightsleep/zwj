@@ -32,6 +32,8 @@
 // API, and changed without notice.
 #[doc(hidden)]
 pub mod classify;
+#[doc(hidden)]
+pub mod filter;
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub mod kernel;

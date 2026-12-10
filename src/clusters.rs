@@ -55,6 +55,9 @@ pub struct Segmenter {
     machine: Machine,
     /// Whether the kernel can run here.
     wide: bool,
+    /// Whether a short text is asked of the filter first, where there is no kernel and there is NEON.
+    #[cfg(target_arch = "aarch64")]
+    calm: bool,
     /// What the way without the kernel tells calm code points by, made when it is first gone.
     soft: std::sync::OnceLock<Soft>,
     /// What a pass works in, kept from one text to the next. A lock that
@@ -181,6 +184,8 @@ impl Segmenter {
             table: TABLE,
             machine,
             wide: wide(),
+            #[cfg(target_arch = "aarch64")]
+            calm: true,
             soft: std::sync::OnceLock::new(),
         }
     }
@@ -188,7 +193,12 @@ impl Segmenter {
     /// The same segmenter going without the kernel, whatever the machine has: for the tests and the benches.
     #[doc(hidden)]
     pub fn portable(self) -> Segmenter {
-        Segmenter { wide: false, ..self }
+        Segmenter {
+            wide: false,
+            #[cfg(target_arch = "aarch64")]
+            calm: false,
+            ..self
+        }
     }
 
     /// Whether the kernel passes the text here.
@@ -442,7 +452,8 @@ impl Segmenter {
     /// The bitmap of a short text, with nothing asked of the allocator and no lock taken: most texts a
     /// program is handed are short. One that is ASCII is told by a look. Another is asked of the kernel's
     /// filter where it lies. What the filter stops goes by the table where it has few bytes, and through
-    /// the kernel from a copy on the stack where it has more. Without the kernel all go by the table.
+    /// the kernel from a copy on the stack where it has more. Without the kernel the filter is asked where
+    /// there is NEON, and what it stops, or all, goes by the table.
     fn few(&self, text: &str) -> [u64; FEW / 64] {
         let (bytes, mut bits) = (text.as_bytes(), [0u64; FEW / 64]);
         if bytes.iter().all(|&b| b < 0x80 && b != b'\r') {
@@ -464,6 +475,12 @@ impl Segmenter {
             }
             // The last chunk was read to its end, past the text.
             if bytes.len() % 64 != 0 { bits[chunks - 1] &= (1 << (bytes.len() % 64)) - 1; }
+            return bits;
+        }
+        // Without the kernel its filter is still to be asked, sixteen bytes a step.
+        #[cfg(target_arch = "aarch64")]
+        if self.calm && crate::filter::calm(bytes, &mut bits) {
+            if bytes.len() % 64 != 0 { bits[bytes.len() / 64] &= (1 << (bytes.len() % 64)) - 1; }
             return bits;
         }
         self.few_walked(text)

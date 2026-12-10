@@ -255,7 +255,8 @@ need `ucd/`, and read `corpus/` if it is there.
 
 A release: the crate depends on a [hakmem](https://github.com/mightsleep/hakmem)
 that is not out yet. Streaming with the state carried between calls. A
-kernel for NEON and for AVX2: other machines go by the table. The
+kernel for NEON and for AVX2: other machines go by the table, and
+with NEON a short text is asked of the kernel's filter first. The
 kernel written on hakmem rather than on raw intrinsics. On aarch64
 the tests pass under qemu, and nothing has been timed there. Word,
 sentence and line breaks are the same kind of machine and are not

@@ -92,6 +92,11 @@ fn fit<L: Copy + Ord>(by: &BTreeMap<L, Vec<u8>>) -> (BTreeMap<L, u8>, [Option<(L
 }
 
 impl Tables {
+    /// The tables of the filter, as `src/filter.bin` has them for a machine without the kernel.
+    pub fn filter_bytes(&self) -> Vec<u8> {
+        [&self.g[..], &self.v, &self.lo, &self.len].concat()
+    }
+
     /// From the tables of the classifier, which know every code point's class by name.
     pub fn from_classes(t: &crate::classify::Tables) -> Tables {
         let syms: Vec<Sym> = t.names.iter().map(|line| {
