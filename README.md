@@ -10,12 +10,20 @@ assert_eq!(clusters.len(), 3);
 assert_eq!(clusters.get(1), Some("🇨🇿"));
 ```
 
+**What this is.** An experiment in how fast a text can be cut into
+characters, and how far the tricks of JSON parsers and chess programs
+go on Unicode. It is not released, it is not fit to be released, and it
+is not written the way code is normally written: the comments read like
+a lab notebook because the repository is one. I take the answers
+seriously, with an oracle, two fuzzers and bugs planted to see them
+caught. Nothing else here is a promise.
+
 It runs on any machine and gives the same answers on each. With AVX-512
 (VBMI and BITALG) and BMI2 a kernel passes the text 64 bytes a step.
 Without them the rules go as a table, eight bytes a step where the text
 lets them, and with AVX2 or NEON the kernel's filter is asked first and
-takes most of a text that has few marks. Not released yet: see what is
-missing, at the end. Every trick it stands on is listed before that.
+takes most of a text that has few marks. Every trick it stands on is
+listed near the end, with what each cost.
 
 ## The method
 
@@ -297,133 +305,236 @@ cargo nextest run --target aarch64-unknown-linux-gnu   # the tests of the other 
 `corpus/` is not in the tree either: any UTF-8 text will do. The tests
 need `ucd/`, and read `corpus/` if it is there.
 
-## The tricks
+## The tricks, and what they cost
 
-Everything the library stands on, from the widest vectors down to a
-word of 64 bits. None of them is new by itself; most come from JSON
-parsers, UTF-8 validators and chess programs.
+Most of these took an evening to find and a night to find out why they
+did not help. What stayed is here, widest vectors first, with what was
+tried next to it and thrown away. Cycles are of the Zen 5 above, a
+chunk of 64 bytes.
 
-**With AVX-512.**
+### Measuring
 
-- *A table asked by a byte.* `vpermb` looks 64 bytes up in a table of
-  64 and `vpermi2b` in one of 128, each byte by its own value. The
-  hash, the filter, the rows of pictographs and the pairs of UTF-8 are
-  all this one instruction.
-- *A perfect hash by displacement.* A code point's key is its lead and
-  the byte after. Every lead has an offset, and the slot is the next
-  byte plus the offset, modulo 128. The offsets are fitted greedily,
-  the leads with most keys first. A second table says whose a slot is,
-  so a key that was never placed is told by one xor.
-- *An interval by one subtraction.* `x - lo`, then less `len` with
-  saturation, is zero exactly where `x` is in `lo..=lo+len`, and the
-  interval may go around the end of the byte. One test for a zero byte
-  (`vptestnmb`) says whether any code point of a chunk is in its.
-- *A bit of a row for every byte.* The properties of a block of 64 code
-  points are a word of 64 bits a property. `vpshufbitqmb` gives every
-  byte of the chunk the bit of that word its low six bits name: one
-  instruction asks a property of all the code points of a chunk. The
-  two blocks last seen are kept in registers.
-- *Three bytes compared at once.* A ZWJ is E2 80 8D: three xors and one
-  ternary logic.
-- *An addition that passes a run.* Where a run of ones is to be
-  crossed, add a one at its start: the carry runs through and lands on
-  the bit after. An Indic conjunct is a linker, marks, and a consonant,
-  so `linker + pass` lands on the consonant. The carry out of the word
-  is what the next chunk is handed. JSON parsers find the end of a
-  string so.
-- *The parity of a run*, as the backslashes of a string are told apart,
-  those that escape from those escaped: a subtraction against a word of
-  alternating bits. Regional indicators go by twos.
-- *A change of coordinates.* `pext` by the mask of starts turns a bit a
-  byte into a bit a code point, and `pdep` turns it back. In between,
-  the code point after is a shift by one, whatever its bytes.
-- *A code point with no branch.* Four bytes read as a number, their
-  leading ones counted, and `pext` by the mask of that length.
-- *The neighbour by a count of zeros.* The last code point under a bit
-  that is not a mark is the highest set bit of a mask: `lzcnt`.
-- *Hangul as arithmetic.* A syllable is three phases and a class is a
-  first phase and a last. Whether a syllable is LV or LVT is its number
-  modulo 28, and 4096 and 64 are both 8 modulo 28, so the residue is a
-  sum of two lookups of its bytes.
-- *A branch the bytes decide.* What sends a chunk to the slow path is a
-  lead of four bytes or a ZWJ, seen before any table is asked.
-- *A filter that learns to keep quiet.* After a chunk it stops, it is
-  not asked for a while, and twice as long after every stop that comes
-  soon.
-- *Loads under a mask.* A short text is read where it lies, with no
-  byte past its end touched and no copy made.
-- *UTF-8 by masks.* The continuations must be where the leads want
-  them: three masks of leads, shifted by one, two and three. Whether a
-  lead and the byte after are a pair UTF-8 has is one lookup, one sum
-  and its top bit. The same masks count code points and units of
-  UTF-16.
-- *Lines* are two compares and a bit carried.
+**The predictor learns the corpus.** A benchmark that passes the same
+half megabyte again and again measures how well a branch predictor
+remembers half a megabyte. On a text it had not seen, the pass of that
+week was half as fast: English 40 GB/s learned and 22 new, Chinese 20
+and 6.7, emoji 8.7 and 4.4. Instructions and cache misses were the
+same. The difference was mispredicted branches at 45 to 60 cycles
+each, because the branch hangs at the end of a long chain of vector
+work and everything begun behind it is thrown away. Every number
+written down before that night went with it, and every table above has
+a column for a text nobody has seen.
 
-**With AVX2.**
+**Instructions, then cycles.** The cycles of a notebook float by a
+tenth between two runs and by a quarter when it feels warm. The
+instructions do not. Two variants are compared by instructions a byte
+first.
 
-- *A table of 64 from tables of sixteen.* `vpshufb` looks a byte up in
-  sixteen, and gives zero where the index has its top bit. Xor the
-  index with a row's number and add 0x70 with saturation: an index of
-  that row is left with its low four bits and no top bit, any other
-  goes over the top. So every row is asked with all the indices and
-  the answers are ored.
-- *An unsigned compare* is a maximum and an equality.
+**The profiler points at the victim.** A short call cost 27 ns and
+`perf` blamed the first instruction that read the text. Store
+forwarding, I said, and passed the first block by value: 26.8 ns. The
+call was 511 instructions of making things a text of 22 bytes never
+uses, and the first load was only where the waiting showed.
 
-**With NEON.**
+**A test is believed after it has caught a planted bug.** Every new
+check here was run against a few bugs put in for it. Twice no planted
+bug could be caught, and both times the condition under test could not
+happen and was deleted. Once six tests passed under qemu in half a
+second each, having returned at their first line.
 
-- *A table of 64 in one instruction.* `tbl` over four registers; an
-  index past the table gives zero, so a table of 128 is two lookups,
-  the second by the index less 64, ored.
-- *A mask out of a vector.* And with the weights of bits, then a sum
-  across each half.
+### With AVX-512
 
-**Through hakmem.** Runs of ASCII 64 bytes a step and the count of bits
-by whatever vectors the machine has, and the rank and select directory
-over the bitmap.
+**The win is in the chunks skipped.** I tried to do without classes:
+outside what always starts a cluster and what always sticks there are
+77 code points and the jamo. It can be done, and a chunk that needs
+the rules then costs what three passes cost. A filter that says
+"nothing here" for most chunks is where the speed is. Of the bytes of
+Japanese 98.8 % are in chunks it lets through, of Chinese 99.5.
 
-**In a word of 64 bits.**
+**No low rank.** Before the filter that is here I wanted a cheaper
+one: cover the code points the rules look at by rectangles, a set of
+blocks times a set of last bytes, and test with a few ands. All of
+Unicode needs between 48 and 111 rectangles, the living scripts 19 to
+30. So the filter is exact instead: a perfect hash and one interval a
+slot.
 
-- *Tests of all bytes at once.* No byte with the top bit, none under
-  0x20, none 0x7F: a subtraction and an and each, as on a chessboard.
-- *Black magic bitboards.* Eight bytes from the start of a code point
-  are a word. The bits that do not tell its kind are set, the word is
-  multiplied by a number that goes with the lead, and the top sixteen
-  bits of the product are where the kind is, in one table of 64 KiB.
-  For leads of three and four bytes the number is made, not searched
-  for.
-- *The kernel's addition, inside a word.* A byte that lets a linker
-  through is all ones, so the carry runs through whole bytes and from
-  one word into the next.
-- *A bit from every byte by a multiplication*, as the squares of a
-  file are brought together.
-- *The first blocker.* `x & -x` is the first byte that stops a run and
-  one less is every bit below it, as the A/B bitboards take a ray.
-- *A word of the answer kept in a register* until it is full.
-- *The text read where it lies.* A word read across two writes of a
-  copy waits for both.
-- *A run that was short is not looked for again at once*: the machine
-  alone for twice as many code points after every short run.
+**A table asked by a byte.** `vpermb` looks 64 bytes up in a table of
+64, `vpermi2b` in one of 128. The hash, the filter, the rows of
+pictographs and the pairs of UTF-8 are that one instruction.
 
-**The rules.**
+**A perfect hash by displacement.** A code point's key is its lead and
+the byte after. Every lead has an offset, and the slot is the next
+byte plus the offset, modulo 128. The offsets are fitted greedily, the
+leads with most keys first. A second table says whose a slot is, so a
+key that was never placed is told by one xor.
 
-- *A machine of 13 states* is the reference, and a table of it is the
-  slow path. Its transition monoid has 23 elements and one group, Z2,
-  which is why the rules have closed forms.
-- *Classes that forget.* After some classes the machine is in one state
-  whatever came before. They are worked out from the machine, not
-  written down, and everything that skips text stands on them: the
-  soft runs, the state after a run, and the clusters of a part of a
-  text, which are found by walking back to such a code point.
+**An interval by one subtraction.** `x - lo`, then less `len` with
+saturation, is zero exactly where `x` is in the interval, and the
+interval may go around the end of the byte. One test for a zero byte
+says whether any code point of the chunk is in its.
 
-**The answer.**
+**A bit of a row for every byte.** The properties of a block of 64
+code points are a word of 64 bits a property, and `vpshufbitqmb` gives
+every byte of the chunk the bit its low six bits name. A text takes
+one or two blocks a chunk, so the two last seen are kept in registers.
+A third in one chunk goes the slow way.
 
-- *A bitmap, and a directory made when it is first needed.* Counting
-  and iterating never need it.
-- *Near before far.* The boundary before or after a byte is looked for
-  in a few words of the bitmap by a count of zeros, and only then by
-  rank and select.
-- *A short text asks nothing of the allocator*: its bitmap is kept
-  with the pieces, and a text of ASCII is told by a look.
+**Emoji cost mispredicts.** A periodic text made of the emoji file ran
+at 40 cycles a chunk and 150 instructions. The file itself took 90
+cycles at 176 instructions, with 0.7 mispredicts a chunk. Three closed
+forms for emoji were built that week, all three correct, and the gain
+was nothing. What helped was to decide early: an emoji comes into a
+text by a lead of four bytes or by E2 80 8D, and both are in the raw
+bytes before any table is asked. An "emoji mode" that took every path
+for sixteen chunks after an emoji had fewer mispredicts and 299
+instructions a chunk, and is not here.
+
+**The branch that was a coin.** After an ASCII control a mark does not
+stick. That exception sat behind `if the chunk has a mark`, which in
+Thai and Tamil is true every other chunk. Without the branch, the
+compare paid always: Thai 37.3 to 27.4 cycles a chunk, Tamil 37.2 to
+28.4, English 23.7 to 25.0.
+
+**An addition that passes a run.** Add a one at the start of a run of
+ones: the carry runs through and lands on the bit after. An Indic
+conjunct is a linker, marks and a consonant, so `linker + pass` lands
+on the consonant, and the carry out of the word is what the next chunk
+is handed. JSON parsers find the end of a string this way. Whether to
+ask at all is the block's matter: asked by block, Hindi went from 45.1
+to 36.6 cycles. Then Korean got slower, because the Korean corpus has
+85 Indic letters in it and the block stayed remembered. A block
+not used for eight chunks is let go. A counter of how warm a block is
+cost twenty instructions everywhere and is not here.
+
+**The parity of a run**, as the backslashes of a JSON string are told
+apart, those that escape from those escaped: one subtraction against a
+word of alternating bits. Regional indicators go by twos.
+
+**A change of coordinates.** `pext` by the mask of starts turns a bit
+a byte into a bit a code point, and `pdep` turns it back. In between,
+"the code point after" is a shift by one.
+
+**Hangul as arithmetic.** A syllable is three phases and a class is a
+first phase and a last. Whether a syllable is LV or LVT is its number
+modulo 28, and 4096 and 64 are both 8 modulo 28, so the residue is a
+sum of two lookups of its bytes. No table of Hangul anywhere.
+
+**Three bytes at once.** A ZWJ is E2 80 8D: three xors and one ternary
+logic.
+
+**One compare is cheaper than it looks.** Folding the control test
+into the compare of CR LF saved a compare into a mask and cost eight
+vector operations: a cycle slower everywhere.
+
+**An answer straight from the filter**, for a block where everything
+the filter stops is a mark: Thai 15 % faster, four other scripts 2 to
+5 % slower, and the exact version came to more instructions than the
+kernel it avoided. Not here.
+
+**A filter that learns to keep quiet.** After a chunk it stops it is
+not asked for a while, and twice as long after every stop that comes
+soon.
+
+**The filter alone, for a short text.** With loads under a mask it
+reads the text where it lies and makes nothing: 27 ns to 10 for a line
+of Czech.
+
+**UTF-8 by masks.** The continuations must be where the leads want
+them: three masks of leads shifted by one, two and three. Whether a
+lead and the byte after are a pair UTF-8 has is one lookup, one sum
+and its top bit. The same masks count code points and units of UTF-16.
+
+### With AVX2 and with NEON
+
+**A table of 64 from tables of sixteen.** `vpshufb` looks a byte up in
+sixteen and gives zero where the index has its top bit. Xor the index
+with a row's number and add 0x70 with saturation: an index of that row
+keeps its low four bits and no top bit, any other goes over the top.
+Every row is asked with all the indices and the answers are ored. Four
+rows for the key, eight for each of three tables, and Russian still
+goes three times as fast as by the words.
+
+**NEON has it in one instruction.** `tbl` over four registers is a
+table of 64, and an index past the table gives zero, so a table of 128
+is two lookups ored. Benchmarked on an x86 notebook under qemu, so not
+benchmarked.
+
+**More steps a call is not faster.** A run of eight steps in one call
+took the ASCII between two accents away from the path that does ASCII
+64 bytes at a time: English 46 % slower.
+
+**The filter cost Hindi 5 % without being called.** The profile had no
+filter in it. The cost was its conditions standing in the hot loop.
+Folded into one compare, "are we past the byte it is next asked at",
+nothing.
+
+### In a word of 64 bits
+
+**Only whole words help.** Without vectors the cost is the branch on a
+code point's length. A cheaper step does nothing about it: walking
+code points from their bytes, with no decode and no machine, gained
+nothing. Taking eight bytes at once where all eight are calm took
+English from 0.48 GB/s to 3.55.
+
+**Black magic bitboards.** The kind of a code point in one read. Eight
+bytes from its start are a word; the bits that do not tell the kind
+are set, the word is multiplied by a number that goes with the lead,
+and the top sixteen bits of the product index a table of 64 KiB. These
+are Volker Annuss's bitboards with a lead for a square. For leads of
+three bytes a random search fails, E1 and EA scatter over the table,
+so the number is made: two bits bring the continuation bytes together
+and seven at the top move the lead's block to its place. Ten to twelve
+percent everywhere over two reads. The search takes 1.4 s, so the
+numbers are written in the source and only checked, as engines do.
+
+**The kernel's addition, inside a word.** A byte that lets a linker
+through is all ones, so the carry runs through whole bytes and from
+one word to the next. For one commit CR and Control were soft and a
+mark stuck after them. Now the machine is asked about every pair of
+soft classes in every state, and a class the formula is wrong after is
+not soft.
+
+**Tests of all bytes at once.** No byte with the top bit, none under
+0x20, none 0x7F: a subtraction and an and each. Mycroft's, by way of
+every chess program.
+
+**A bit from every byte by a multiplication**, as the squares of a
+file are brought together.
+
+**The first blocker.** `x & -x` is the first byte that stops a run and
+one less is every bit below it, as Bitfoot's A/B bitboards take a ray.
+
+**Read the text, not a copy of it.** Sixteen bytes copied to the stack
+and then read as a word across the two stores: 60 % more cycles. The
+load waits for both stores and takes neither.
+
+**Branches write the bitmap faster.** Two versions with no branch were
+3 to 20 % slower than the one with two.
+
+**Two blocks remembered, as the kernel does**, hit 69 % of the bytes
+of Hindi and were slower: the compare of two slots in a word costs
+what sixteen reads cost.
+
+**A count that cost more than the work.** Counting the leads of four
+bytes with a loop over the bytes took 70 ns on a text the kernel
+passes in 60. The filter counts them now, as it stops.
+
+### The rules and the answer
+
+**A machine of 13 states** is the reference and, as a table, the slow
+path. Its transition monoid has 23 elements and one group, Z2, the
+parity of the flags, which is why the rules have closed forms.
+
+**Classes that forget.** After some classes the machine is in one
+state whatever came before. They are worked out from the machine and
+not written down, and everything that skips text stands on them: the
+runs of calm code points, the state after a run, and the clusters of a
+part of a text, found by walking back to such a code point.
+
+**A bitmap, and a directory made late.** Counting and iterating never
+need rank or select. The boundary next to a byte is looked for in a
+few words of the bitmap first. A short text keeps its bitmap with the
+pieces and asks nothing of the allocator.
 
 ## What is missing
 
