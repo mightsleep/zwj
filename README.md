@@ -41,11 +41,6 @@ start.
 cargo nextest run
 ```
 
-One test is ignored: the variant that fuses the three passes into one
-is wrong where a run of regional indicators crosses a chunk holding an
-odd number of code points. It is also the slower variant, and not the
-one in the table below.
-
 ## Numbers
 
 GB/s on one core of a Ryzen AI 5 340 (Zen 5), `target-cpu=native`,
