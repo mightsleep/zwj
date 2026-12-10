@@ -1,0 +1,50 @@
+# The tests on the three kinds of machine the library has a way for: an
+# x86_64 runner, which may or may not have the AVX-512 the kernel wants
+# and goes by AVX2 if not; Neoverse; and Apple silicon. On the last two
+# the NEON filter runs on metal and not under qemu.
+#
+# hakmem is a path dependency until its 0.4 is out: it is checked out
+# beside this repository, where Cargo.toml looks for it.
+name: ci
+"on":
+  pull_request: {}
+  push:
+    branches:
+    - main
+permissions: {}
+defaults:
+  run:
+    shell: bash
+    working-directory: zwj
+jobs:
+  test:
+    name: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+        - ubuntu-latest
+        - ubuntu-24.04-arm
+        - macos-15
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        path: zwj
+        persist-credentials: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: mightsleep/hakmem
+        path: hakmem
+        persist-credentials: false
+    # Nightly for one of the segmenters the benchmarks are against, which wants portable SIMD; the
+    # library itself builds on stable.
+    - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+      with:
+        toolchain: nightly
+    # The tables in the source are checked against the files of the Unicode they are of.
+    - run: bash fetch-ucd.sh 18.0.0
+    - run: bash fetch-corpus.sh
+    - run: cargo test

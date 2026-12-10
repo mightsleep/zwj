@@ -293,6 +293,7 @@ the tables are of.
 ```sh
 nix develop                         # the toolchain, cargo-nextest, cargo-fuzz, and on x86-64 a cross linker and qemu
 ./fetch-ucd.sh                      # UCD files into ucd/, not kept in the tree
+./fetch-corpus.sh                   # the texts into corpus/, not kept in the tree either
 cargo run --release --example tables      # src/tables.bin, which the library is built with
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
 LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
@@ -302,8 +303,11 @@ cargo fuzz run pieces             # every question of the pieces, lines and clus
 cargo nextest run --target aarch64-unknown-linux-gnu   # the tests of the other architecture, under qemu
 ```
 
-`corpus/` is not in the tree either: any UTF-8 text will do. The tests
-need `ucd/`, and read `corpus/` if it is there.
+The texts are the article on India from nine Wikipedias, as wikitext,
+and the emoji test file of Unicode; any UTF-8 text will do. The tests
+need `ucd/` and `corpus/`. The workflow `ci` runs them on an x86-64
+runner, on Neoverse and on Apple silicon, and `bench`, started by hand,
+prints the tables of the benchmarks on the same three.
 
 ## The tricks, and what they cost
 

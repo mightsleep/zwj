@@ -1,0 +1,76 @@
+# By hand: the tables of the README's benchmarks from machines this one
+# is not. An x86_64 runner, Neoverse and Apple silicon, built for the
+# machine it runs on. The tables go to the run's summary and up as an
+# artifact a runner. A shared runner is a noisy neighbour's machine: the
+# columns of one table stand to each other, and no number is the last word.
+#
+# hakmem is a path dependency until its 0.4 is out: it is checked out
+# beside this repository, where Cargo.toml looks for it.
+name: bench
+"on":
+  workflow_dispatch:
+    inputs:
+      hakmem:
+        description: the branch, tag or commit of hakmem to build with
+        default: main
+        required: true
+        type: string
+permissions: {}
+defaults:
+  run:
+    shell: bash
+    working-directory: zwj
+jobs:
+  bench:
+    name: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+        - ubuntu-latest
+        - ubuntu-24.04-arm
+        - macos-15
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        path: zwj
+        persist-credentials: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: mightsleep/hakmem
+        ref: ${{ inputs.hakmem }}
+        path: hakmem
+        persist-credentials: false
+    # Nightly for one of the segmenters the benchmarks are against, which wants portable SIMD; the
+    # library itself builds on stable.
+    - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+      with:
+        toolchain: nightly
+    - run: bash fetch-corpus.sh
+    # Which machine this was: the numbers are of it.
+    - run: |
+        { lscpu 2>/dev/null | grep -E '^(Architecture|Model name|Vendor ID|Flags|Features)' || sysctl -n machdep.cpu.brand_string; } | cut -c1-2000 > cpu.txt
+        cat cpu.txt
+    - env:
+        RUSTFLAGS: -C target-cpu=native
+      run: cargo run --release --example bench -- corpus/*.txt > bench.md
+    - env:
+        RUNNER: ${{ matrix.runner }}
+      run: |
+        {
+          echo "## $RUNNER"
+          echo
+          echo '```'
+          grep -v -E '^(Flags|Features)' cpu.txt
+          echo '```'
+          cat bench.md
+        } >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ format('bench-{0}', matrix.runner) }}
+        path: |
+          zwj/bench.md
+          zwj/cpu.txt
