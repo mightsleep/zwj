@@ -19,5 +19,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "pieces"
+path = "fuzz_targets/pieces.rs"
+test = false
+doc = false
+bench = false
+
 # Not a member of a workspace above it.
 [workspace]

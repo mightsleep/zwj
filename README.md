@@ -145,10 +145,15 @@ closed forms at all.
   text lies and the way without it, each against
   `unicode-segmentation`, and the UTF-8 pass against the standard
   library.
+- A second fuzzer for what is asked of the pieces: clusters, lines
+  and code points, each against a list of starts made another way,
+  at every byte and for every piece; and the clusters of a part of a
+  text against those of the whole.
 
 ```sh
 cargo nextest run
 cargo fuzz run clusters
+cargo fuzz run pieces
 ```
 
 ## Numbers
@@ -239,6 +244,7 @@ cargo run --release --example tables      # src/tables.bin, which the library is
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
 LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
 cargo fuzz run clusters           # any bytes, every way the library has against unicode-segmentation
+cargo fuzz run pieces             # every question of the pieces, lines and clusters of a part
 ```
 
 `corpus/` is not in the tree either: any UTF-8 text will do. The tests
