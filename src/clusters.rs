@@ -216,11 +216,12 @@ impl Segmenter {
         // The word of the bitmap being written, kept out of the array until it is full.
         let (mut acc, mut at) = (0u64, 0usize);
         macro_rules! mark {
-            ($i:expr, $m:expr) => {{
+            ($i:expr, $m:expr) => { mark!($i, $m, 8) };
+            ($i:expr, $m:expr, $n:expr) => {{
                 let (w, b, m): (usize, usize, u64) = ($i / 64, $i % 64, $m);
                 if w != at { bits[at] |= acc; acc = 0; at = w; }
                 acc |= m << b;
-                if b > 56 { bits[w + 1] |= m.checked_shr(64 - b as u32).unwrap_or(0); }
+                if b > 64 - $n { bits[w + 1] |= m.checked_shr(64 - b as u32).unwrap_or(0); }
             }};
         }
         let (mut state, mut i) = (0, 0);
@@ -245,6 +246,16 @@ impl Segmenter {
                 let under = w.wrapping_sub(0x20 * LOW) & !w;
                 let del = (w ^ 0x7F * LOW).wrapping_sub(LOW) & !(w ^ 0x7F * LOW);
                 if (w | under | del) & 0x80 * LOW == 0 {
+                    // Sixteen bytes a step where the next eight are such too: the tests of two words and one
+                    // write to the bitmap.
+                    let v = u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap());
+                    let more = v | v.wrapping_sub(0x20 * LOW) & !v | (v ^ 0x7F * LOW).wrapping_sub(LOW) & !(v ^ 0x7F * LOW);
+                    if more & 0x80 * LOW == 0 {
+                        mark!(i, 0xFFFF, 16);
+                        armed = 0;
+                        i += 16;
+                        continue;
+                    }
                     mark!(i, 0xFF);
                     armed = 0;
                     i += 8;
