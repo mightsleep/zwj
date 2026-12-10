@@ -20,7 +20,7 @@ fn the_tables_in_the_source_are_the_tables_of_the_ucd() {
 /// None, and a line on stderr, where the passes cannot run. Every text
 /// that has a middle is passed where it lies: the copy is the old way.
 fn segmenter() -> Option<Segmenter> {
-    let s = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).copy_below(0);
+    let s = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).copy_below(0).short_below(0);
     if !s.kernel() { eprintln!("skipped: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); }
     s.kernel().then_some(s)
 }
@@ -135,8 +135,10 @@ fn a_cluster_longer_than_the_bitmap_is_searched_is_found() {
 /// The way of a machine without the kernel: the same texts, and where the kernel runs, its bitmap bit for bit.
 #[test]
 fn the_rules_as_a_table_answer_as_the_kernel() {
-    let slow = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).portable();
+    let slow = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).portable().short_below(0);
     let fast = segmenter();
+    // And the short way of each, which a text of a few hundred bytes goes where it is not told otherwise.
+    let short = [Segmenter::new().portable(), Segmenter::new()];
     let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "\r\n", "สวัสดี", "\u{301}", "1\u{FE0F}\u{20E3}", "中文", "ё", "🇩", "\u{600}a", "ᄀ각"];
     let mut seed = 11u64;
     let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
@@ -169,6 +171,7 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
         let c = slow.clusters(text);
         if text.len() < 20_000 { check(&c, text); } else { assert!(c.iter().eq(text.graphemes(true))); }
         assert_eq!(slow.count(text), c.len());
+        for s in &short { assert_eq!((s.clusters(text).bits(), s.count(text)), (c.bits(), c.len())); }
         if let Some(fast) = &fast { assert_eq!((c.bits(), c.len()), (fast.clusters(text).bits(), fast.count(text))); }
         let (from, to) = (text.len() / 3, text.len() / 2);
         let (at, part) = slow.clusters_in(text, text.floor_char_boundary(from)..text.floor_char_boundary(to));

@@ -12,7 +12,7 @@
 use crate::classify::Tables;
 #[cfg(target_arch = "x86_64")]
 use crate::pipeline::{AFTER, BEFORE, Bufs, direct_on};
-use crate::pieces::Pieces;
+use crate::pieces::{FEW, Pieces};
 use crate::ucd::{GCBS, INCBS, START, Sym, brk, intern, step};
 use core::ops::Range;
 #[cfg(target_arch = "x86_64")]
@@ -42,6 +42,8 @@ pub struct Segmenter {
     resets: Vec<bool>,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     copy_below: usize,
+    /// Texts of this many bytes and fewer go the short way.
+    short: usize,
     /// The rules as a table, for a machine the kernel cannot run on.
     machine: Machine,
     /// Whether the kernel can run here.
@@ -168,6 +170,7 @@ impl Segmenter {
             t,
             resets,
             copy_below: 1 << 14,
+            short: FEW,
             machine,
             wide: wide(),
             soft: std::sync::OnceLock::new(),
@@ -285,12 +288,19 @@ impl Segmenter {
     /// every code point that is no mark, and at no consonant that a linker reaches through marks, which
     /// one addition says. No code point is made of the bytes and there is no branch on one.
     fn walked(&self, text: &str) -> Vec<u64> {
+        let mut bits = vec![0u64; text.len().div_ceil(64) + 1];
+        self.walk(text, &mut bits);
+        bits.truncate(text.len().div_ceil(64));
+        bits
+    }
+
+    /// [`walked`](Self::walked) into `bits`, which are zeros and a word more than the text has.
+    fn walk(&self, text: &str, bits: &mut [u64]) {
         const LOW: u64 = 0x0101_0101_0101_0101;
         // A bit of every byte brought together, as the squares of a file are by a multiplication.
         let gather = |x: u64| (x & LOW).wrapping_mul(0x0102_0408_1020_4080) >> 56;
         let c = self.soft.get_or_init(|| self.soft());
         let (bytes, m) = (text.as_bytes(), &self.machine);
-        let mut bits = vec![0u64; text.len().div_ceil(64) + 1];
         // The word of the bitmap being written, kept out of the array until it is full.
         let (mut acc, mut at) = (0u64, 0usize);
         macro_rules! mark {
@@ -387,8 +397,6 @@ impl Segmenter {
             if i > from { state = self.settle(text, from, entry, i); }
         }
         bits[at] |= acc;
-        bits.truncate(text.len().div_ceil(64));
-        bits
     }
 
     /// Texts of fewer bytes than this are passed from a copy: where a text
@@ -397,6 +405,13 @@ impl Segmenter {
     #[doc(hidden)]
     pub fn copy_below(self, bytes: usize) -> Segmenter {
         Segmenter { copy_below: bytes, ..self }
+    }
+
+    /// Texts of fewer bytes than this go the short way, and none where it is zero: for the tests, which ask
+    /// the long way about short texts too.
+    #[doc(hidden)]
+    pub fn short_below(self, bytes: usize) -> Segmenter {
+        Segmenter { short: bytes.min(FEW + 1).saturating_sub(1), ..self }
     }
 
     /// With the arrays the passes work in, kept or new.
@@ -413,7 +428,33 @@ impl Segmenter {
     /// The clusters of a text. The pass reads the text where it lies, but
     /// for its two ends, which it reads from a copy with room around them.
     pub fn clusters<'a>(&self, text: &'a str) -> Clusters<'a> {
-        Pieces::from_bits(text, self.bits(text))
+        if text.len() <= self.short { Pieces::few(text, self.few(text)) } else { Pieces::from_bits(text, self.bits(text)) }
+    }
+
+    /// The bitmap of a short text, with nothing asked of the allocator and no lock taken: most texts a
+    /// program is handed are short. One that is ASCII is told by a look. Another goes through the kernel from
+    /// a copy on the stack, or by the table.
+    fn few(&self, text: &str) -> [u64; FEW / 64] {
+        let (bytes, mut bits) = (text.as_bytes(), [0u64; FEW / 64]);
+        if bytes.iter().all(|&b| b < 0x80 && b != b'\r') {
+            for (w, word) in bits.iter_mut().enumerate().take(bytes.len().div_ceil(64)) { *word = !0 >> (64 - (bytes.len() - 64 * w).min(64)); }
+            return bits;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.wide {
+            let mut buf = [0u8; BEFORE + FEW + AFTER];
+            buf[BEFORE..BEFORE + bytes.len()].copy_from_slice(bytes);
+            let chunks = bytes.len().div_ceil(64);
+            // SAFETY: `with` saw the features the kernel is compiled for, which is what `wide` says.
+            unsafe { crate::kernel::kernel(&self.k, &buf, BEFORE, chunks, &mut bits) };
+            // The last chunk was read to its end, past the text.
+            if bytes.len() % 64 != 0 { bits[chunks - 1] &= (1 << (bytes.len() % 64)) - 1; }
+            return bits;
+        }
+        let mut room = [0u64; FEW / 64 + 1];
+        self.walk(text, &mut room);
+        bits.copy_from_slice(&room[..FEW / 64]);
+        bits
     }
 
     /// How many clusters a text has, where no more is asked of it: a text that is ASCII is told by a look
@@ -424,6 +465,9 @@ impl Segmenter {
         // Where the blocks stopped at a byte, the rest starts with it.
         if bytes[seen..].iter().all(|&b| b < 0x80 && b != b'\r') {
             return bytes.len();
+        }
+        if bytes.len() <= self.short {
+            return self.few(text)[..bytes.len().div_ceil(64)].iter().map(|w| w.count_ones() as usize).sum();
         }
         self.bits(text).count_ones()
     }
@@ -459,10 +503,6 @@ impl Segmenter {
     /// few hundred bytes, from copies. Each pass is right after its first
     /// code point, and the three overlap by one.
     fn bits(&self, text: &str) -> Vec<u64> {
-        // A short text that is ASCII is told by a look: most texts a program is handed are both.
-        if (1..=64).contains(&text.len()) && text.bytes().all(|b| b < 0x80 && b != b'\r') {
-            return vec![!0 >> (64 - text.len())];
-        }
         #[cfg(target_arch = "x86_64")]
         if self.wide {
             return self.work(|b| self.bits_in(text, b));

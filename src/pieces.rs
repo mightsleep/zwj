@@ -15,6 +15,15 @@ use hakmem::Words;
 use hakmem::rank9::Rank9;
 use std::sync::OnceLock;
 
+/// The most bytes of a text whose bitmap is kept with the pieces and not on the heap.
+pub(crate) const FEW: usize = 256;
+
+/// A bitmap: of a short text here, of a longer one on the heap.
+enum Bits {
+    Few([u64; FEW / 64]),
+    Many(Vec<u64>),
+}
+
 /// How many words of the bitmap a question about a neighbour looks at before it asks the directory.
 const NEAR: usize = 4;
 
@@ -38,7 +47,7 @@ const NEAR: usize = 4;
 /// ```
 pub struct Pieces<'a> {
     text: &'a str,
-    bits: Vec<u64>,
+    bits: Bits,
     /// How many pieces: the bits, counted once.
     len: usize,
     /// The directory of rank and select, made when a question first needs it: counting, iterating and a
@@ -52,16 +61,25 @@ impl<'a> Pieces<'a> {
     pub fn from_bits(text: &'a str, bits: Vec<u64>) -> Pieces<'a> {
         debug_assert!(bits.len() == text.len().div_ceil(64) && bits.first().is_none_or(|w| w & 1 == 1));
         let len = bits.count_ones();
-        Pieces { text, bits, len, dir: OnceLock::new() }
+        Pieces { text, bits: Bits::Many(bits), len, dir: OnceLock::new() }
+    }
+
+    /// From the bitmap of a text of [`FEW`] bytes at most, which is kept where the pieces are: nothing is
+    /// asked of the allocator for a short text.
+    pub(crate) fn few(text: &'a str, bits: [u64; FEW / 64]) -> Pieces<'a> {
+        debug_assert!(text.len() <= FEW && (text.is_empty() || bits[0] & 1 == 1));
+        // The words the text has, most often one: all four at once are counted by a longer way round.
+        let len = bits[..text.len().div_ceil(64)].iter().map(|w| w.count_ones() as usize).sum();
+        Pieces { text, bits: Bits::Few(bits), len, dir: OnceLock::new() }
     }
 
     fn dir(&self) -> Rank9<'_> {
         let (counts, select) = self.dir.get_or_init(|| {
-            let (mut counts, mut select) = (vec![0; Rank9::counts_len(self.bits.len())], vec![0; Rank9::select_len(self.bits.len())]);
-            Rank9::build(&self.bits, &mut counts, &mut select);
+            let (mut counts, mut select) = (vec![0; Rank9::counts_len(self.bits().len())], vec![0; Rank9::select_len(self.bits().len())]);
+            Rank9::build(self.bits(), &mut counts, &mut select);
             (counts, select)
         });
-        Rank9::from_parts(&self.bits, counts, select)
+        Rank9::from_parts(self.bits(), counts, select)
     }
 
     /// The text the pieces are of.
@@ -70,8 +88,12 @@ impl<'a> Pieces<'a> {
     }
 
     /// The bitmap: bit `i % 64` of word `i / 64` is set where a piece starts at byte `i`.
+    #[inline]
     pub fn bits(&self) -> &[u64] {
-        &self.bits
+        match &self.bits {
+            Bits::Few(words) => &words[..self.text.len().div_ceil(64)],
+            Bits::Many(words) => words,
+        }
     }
 
     /// How many pieces the text has.
@@ -86,7 +108,7 @@ impl<'a> Pieces<'a> {
 
     /// Whether a piece starts or the text ends at byte `at`.
     pub fn is_boundary(&self, at: usize) -> bool {
-        at == self.text.len() || at < self.text.len() && self.bits[at / 64] >> (at % 64) & 1 == 1
+        at == self.text.len() || at < self.text.len() && self.bits()[at / 64] >> (at % 64) & 1 == 1
     }
 
     /// The last boundary at or before byte `at`: where the piece that
@@ -96,10 +118,10 @@ impl<'a> Pieces<'a> {
         if at == self.text.len() { return at; }
         // Near at hand in nearly every text: the words at and before the byte, a few of them.
         let (w, b) = (at / 64, at % 64);
-        let mut x = self.bits[w] & (!0 >> (63 - b));
+        let mut x = self.bits()[w] & (!0 >> (63 - b));
         for back in 0..NEAR.min(w + 1) {
             if x != 0 { return 64 * (w - back) + 63 - x.leading_zeros() as usize; }
-            if back < w { x = self.bits[w - back - 1]; }
+            if back < w { x = self.bits()[w - back - 1]; }
         }
         self.offset(self.index(at)).unwrap()
     }
@@ -108,12 +130,12 @@ impl<'a> Pieces<'a> {
     pub fn ceil(&self, at: usize) -> usize {
         assert!(at <= self.text.len());
         let (w, b) = (at / 64, at % 64);
-        if w == self.bits.len() { return self.text.len(); }
-        let mut x = self.bits[w] >> b << b;
+        if w == self.bits().len() { return self.text.len(); }
+        let mut x = self.bits()[w] >> b << b;
         for on in 0..NEAR {
             if x != 0 { return 64 * (w + on) + x.trailing_zeros() as usize; }
-            if w + on + 1 == self.bits.len() { return self.text.len(); }
-            x = self.bits[w + on + 1];
+            if w + on + 1 == self.bits().len() { return self.text.len(); }
+            x = self.bits()[w + on + 1];
         }
         self.offset(self.dir().rank(at)).unwrap()
     }
@@ -141,7 +163,7 @@ impl<'a> Pieces<'a> {
             return before(range.end) - before(range.start);
         }
         // Up to the bit of `range.end` in the last word, and from the bit of `range.start` in the first.
-        let word = |w: usize| self.bits.get(w).map_or(0, |&x| if w == to { x & !(!0 << (range.end % 64)) } else { x });
+        let word = |w: usize| self.bits().get(w).map_or(0, |&x| if w == to { x & !(!0 << (range.end % 64)) } else { x });
         (from..=to).map(|w| if w == from { word(w) >> (range.start % 64) } else { word(w) }.count_ones() as usize).sum()
     }
 
@@ -224,7 +246,7 @@ impl<'a> Pieces<'a> {
 
     /// The bytes where pieces start, in order.
     pub fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
-        self.bits.iter().enumerate().flat_map(|(w, &x)| {
+        self.bits().iter().enumerate().flat_map(|(w, &x)| {
             let mut x = x;
             core::iter::from_fn(move || {
                 (x != 0).then(|| {
@@ -238,8 +260,8 @@ impl<'a> Pieces<'a> {
 
     /// The pieces, in order, from either end.
     pub fn iter(&self) -> Iter<'_, 'a> {
-        let first = self.bits.first().map_or(0, |w| w & !1);
-        Iter { pieces: self, left: self.len(), index: 0, from: 0, front: (0, first), to: self.text.len(), back: (self.bits.len().saturating_sub(1), self.bits.last().copied().unwrap_or(0)) }
+        let first = self.bits().first().map_or(0, |w| w & !1);
+        Iter { pieces: self, left: self.len(), index: 0, from: 0, front: (0, first), to: self.text.len(), back: (self.bits().len().saturating_sub(1), self.bits().last().copied().unwrap_or(0)) }
     }
 }
 
@@ -288,7 +310,7 @@ impl<'a> Iterator for Iter<'_, 'a> {
         // The last piece left ends where the other end has come to: a start is there for the others.
         self.from = if self.left == 0 { self.to } else {
             let (mut w, mut x) = self.front;
-            while x == 0 { w += 1; x = self.pieces.bits[w]; }
+            while x == 0 { w += 1; x = self.pieces.bits()[w]; }
             self.front = (w, x & (x - 1));
             64 * w + x.trailing_zeros() as usize
         };
@@ -312,7 +334,7 @@ impl<'a> Iterator for Iter<'_, 'a> {
         if n >= FAR {
             let at = self.pieces.offset(self.index + n).unwrap();
             (self.left, self.index, self.from) = (self.left - n, self.index + n, at);
-            self.front = (at / 64, self.pieces.bits[at / 64] & (!1 << (at % 64)));
+            self.front = (at / 64, self.pieces.bits()[at / 64] & (!1 << (at % 64)));
         } else {
             for _ in 0..n { self.next(); }
         }
@@ -326,7 +348,7 @@ impl<'a> DoubleEndedIterator for Iter<'_, 'a> {
         self.left -= 1;
         let to = self.to;
         let (mut w, mut x) = self.back;
-        while x == 0 { w -= 1; x = self.pieces.bits[w]; }
+        while x == 0 { w -= 1; x = self.pieces.bits()[w]; }
         let b = 63 - x.leading_zeros() as usize;
         self.back = (w, x & !(1 << b));
         self.to = 64 * w + b;
