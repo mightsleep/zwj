@@ -12,7 +12,7 @@
 use crate::classify::Tables;
 use crate::pipeline::{AFTER, BEFORE, Bufs, direct_on};
 use crate::pieces::Pieces;
-use crate::ucd::{GCBS, INCBS, START, Sym, intern, step};
+use crate::ucd::{GCBS, INCBS, START, Sym, brk, intern, step};
 use core::ops::Range;
 use std::sync::Mutex;
 use hakmem::Words;
@@ -25,6 +25,10 @@ pub struct Segmenter {
     /// whatever the state before it.
     resets: Vec<bool>,
     copy_below: usize,
+    /// The rules as a table, for a machine the kernel cannot run on.
+    machine: Machine,
+    /// Whether the kernel can run here.
+    wide: bool,
     /// What a pass works in, kept from one text to the next. A lock that
     /// is never waited for: a call that finds it taken works in its own.
     kept: Mutex<Bufs>,
@@ -34,9 +38,8 @@ pub struct Segmenter {
 /// more has them freed after it.
 const KEEP: usize = 1 << 22;
 
-/// The classes that forget: worked out from the machine, over every state
-/// it can be in, not written down.
-pub fn resets(names: &[String]) -> Vec<bool> {
+/// The classes as the rules know them, and every state the machine of the rules can be in, the start first.
+fn reach(names: &[String]) -> (Vec<Sym>, Vec<crate::ucd::St>) {
     let syms: Vec<Sym> = names
         .iter()
         .map(|line| {
@@ -55,7 +58,33 @@ pub fn resets(names: &[String]) -> Vec<bool> {
         }
         done += 1;
     }
+    (syms, states)
+}
+
+/// The classes that forget: worked out from the machine, over every state
+/// it can be in, not written down.
+pub fn resets(names: &[String]) -> Vec<bool> {
+    let (syms, states) = reach(names);
     syms.iter().map(|&x| states.iter().all(|&s| step(s, x) == step(START, x))).collect()
+}
+
+/// The machine of the rules as a table: for a state and a class, the state
+/// after a code point of the class, and in the top bit whether a cluster
+/// starts at it. The way of a machine the kernel cannot run on, and the
+/// same answers: both are made from the one set of rules.
+struct Machine {
+    classes: usize,
+    next: Vec<u8>,
+}
+
+impl Machine {
+    fn new(names: &[String]) -> Machine {
+        let (syms, states) = reach(names);
+        assert!(states.len() <= 128);
+        let at = |s| states.iter().position(|&x| x == s).unwrap() as u8;
+        let next = states.iter().flat_map(|&s| syms.iter().map(move |&x| (s, x))).map(|(s, x)| at(step(s, x)) | (brk(s, x) as u8) << 7).collect();
+        Machine { classes: syms.len(), next }
+    }
 }
 
 impl Segmenter {
@@ -67,10 +96,26 @@ impl Segmenter {
             && is_x86_feature_detected!("avx512vbmi")
             && is_x86_feature_detected!("avx512bitalg")
             && is_x86_feature_detected!("bmi2");
-        have.then(|| {
-            let (k, resets) = (crate::kernel::Tables::from_classes(&t), resets(&t.names));
-            Segmenter { t, k, resets, copy_below: 1 << 14, kept: Mutex::new(Bufs::default()) }
-        })
+        have.then(|| Segmenter { wide: true, ..Segmenter::portable(t) })
+    }
+
+    /// From the table of classes, for any machine: a code point a step,
+    /// by the rules as a table. The answers of [`new`](Self::new), slower.
+    pub fn portable(t: Tables) -> Segmenter {
+        let (k, resets, machine) = (crate::kernel::Tables::from_classes(&t), resets(&t.names), Machine::new(&t.names));
+        Segmenter { t, k, resets, copy_below: 1 << 14, machine, wide: false, kept: Mutex::new(Bufs::default()) }
+    }
+
+    /// A bit at every byte of `text` where a cluster starts, a code point a step.
+    fn walked(&self, text: &str) -> Vec<u64> {
+        let mut bits = vec![0u64; text.len().div_ceil(64)];
+        let mut state = 0;
+        for (i, c) in text.char_indices() {
+            let to = self.machine.next[state * self.machine.classes + self.class(c)];
+            bits[i / 64] |= u64::from(to >> 7) << (i % 64);
+            state = usize::from(to & 0x7F);
+        }
+        bits
     }
 
     /// Texts of fewer bytes than this are passed from a copy: where a text
@@ -129,6 +174,9 @@ impl Segmenter {
     /// few hundred bytes, from copies. Each pass is right after its first
     /// code point, and the three overlap by one.
     fn bits(&self, text: &str) -> Vec<u64> {
+        if !self.wide {
+            return self.walked(text);
+        }
         self.work(|b| self.bits_in(text, b))
     }
 
