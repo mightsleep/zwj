@@ -162,7 +162,13 @@ impl Segmenter {
                         0xC0 | 0xC1 => ANY,
                         0xC2..0xE0 => of((l & 0x1F) << 6 | c1),
                         0xE0..0xF0 => { let cp = (l & 0xF) << 12 | c1 << 6 | c2; if cp < 0x800 || (0xD800..0xE000).contains(&cp) { ANY } else { of(cp) } }
-                        _ => 0,
+                        // Of four bytes: the kind of the 64 code points that the three bytes are of, if they are of one.
+                        // A pictograph is soft, so its block mostly is; a block with the tones of skin or the flags is not.
+                        0xF0..0xF5 => {
+                            let cp = (l & 7) << 18 | c1 << 12 | c2 << 6;
+                            if !(0x10000..0x110000).contains(&cp) { ANY } else if (1..64).all(|c3| of(cp | c3) == of(cp)) { of(cp) } else { 0 }
+                        }
+                        _ => ANY,
                     };
                     if k != ANY { v.push((l as u64 | (c1 as u64) << 8 | (c2 as u64) << 16 | !MASK, k)); }
                 }
@@ -443,7 +449,7 @@ const CONS: u8 = 16;
 
 /// The bits of three bytes that a kind hangs on, and the bits of the index of the table of kinds.
 const MASK: u64 = 0x3F_3FFF;
-const MB: u32 = 15;
+const MB: u32 = 16;
 
 /// A slot no code point has, and a code point that is no text.
 const EMPTY: u8 = 0xFF;
@@ -476,14 +482,14 @@ const MAGIC: [u64; 256] = [
     0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
     0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
     0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
-    0x0000000000000000, 0x0000000000000000, 0x2f01000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
-    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3200000000000001, 0x6102000000000000, 0x0000000000000000, 0x0000000000000000,
-    0x0000000000000000, 0x0000000000000000, 0x3901000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x1d01000000000000, 0x0e01000000000000,
-    0x0e02000000000001, 0xd403000000000000, 0x0000000000000000, 0x1002000000000000, 0x0401000000000001, 0xbf02000000000000, 0x2e09000000000000, 0x3204000000000001,
-    0x0001000400000000, 0x0001000400000000, 0x7c01000400000000, 0xc401000400000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
-    0x0000000000000000, 0x0000000000000000, 0x2c01000400000000, 0x0000000000000000, 0x0000000000000000, 0x7001000400000000, 0x0000000000000000, 0x2001000400000000,
-    0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001,
-    0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001,
+    0x0000000000000000, 0x0000000000000000, 0x4801000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0200000000000001, 0x1b02000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x4a01000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x4801000000000001, 0x2602000000000000,
+    0x0e01000000000001, 0x2004000000000001, 0x0000000000000000, 0xe902000000000000, 0x1202000000000000, 0x0802000000000000, 0x0205000000000000, 0xa102000000000000,
+    0x0001000400000000, 0x0001000400000000, 0x2401000400000000, 0xaa01000400000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0001000400000000, 0x0000000000000000, 0x0000000000000000, 0x1801000400000000, 0x0000000000000000, 0x0001000400000000,
+    0x0201000400000000, 0x0000000000000000, 0x0000000000000000, 0x2a01000400000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
 ];
 
 /// The table of kinds that the numbers `magic` make of the code points of every lead, if no two of another kind
@@ -501,14 +507,14 @@ fn place(leads: &[Vec<(u64, u8)>], magic: &[u64; 256]) -> Option<Box<[u8; 1 << M
     Some(table.into_boxed_slice().try_into().unwrap())
 }
 
-/// A number for every lead. For a lead of three bytes the numbers are made, not looked for: 2^34 brings the low
-/// bits of the third byte to the index above its lowest bit and 2^48 those of the second above them, and the
-/// lowest bit of the third byte falls off the top; the lowest bit of the index is then the lead's own, from its two
-/// low bits, so a lead takes every other slot of 8192 and two leads lie in one another. The top seven bits of a
+/// A number for every lead. For a lead of three bytes or of four the numbers are made, not looked for: 2^34
+/// brings the low bits of the third byte into the index and 2^48 those of the second above them, and the lowest
+/// bit of the third byte falls off the top; the bits of the index under them are then the lead's own, from its low
+/// bits, so a lead takes every fourth slot of 16384 and four leads lie in one another. The top seven bits of a
 /// number multiply only the low seven of the lead: they move all the code points of a lead by the same number of
 /// slots, as the offset of a fancy magic does. For the other leads a number is looked for among those of two bits
 /// and a move. Of the numbers that fit what the table has, the one that takes fewest new slots; the leads of three
-/// bytes first, the rest after, in the room they leave.
+/// bytes and of four first, the rest after, in the room they leave.
 fn search(leads: &[Vec<(u64, u8)>]) -> Box<[u64; 256]> {
     let mut cands = vec![0u64];
     for k in 0..128u64 { for a in 0..57 { cands.push(1 << a | k << 57); } }
@@ -518,12 +524,12 @@ fn search(leads: &[Vec<(u64, u8)>]) -> Box<[u64; 256]> {
     let (mut stamp, mut scratch, mut round) = (vec![0u32; 1 << MB], vec![0u8; 1 << MB], 0u32);
     let kinds = |v: &[(u64, u8)]| { let mut k: Vec<u8> = v.iter().map(|x| x.1).collect(); k.sort(); k.dedup(); k.len() };
     let mut order: Vec<usize> = (0..256).collect();
-    order.sort_by_key(|&l| std::cmp::Reverse(((0xE0..0xF0).contains(&l) && kinds(&leads[l]) > 1, kinds(&leads[l]), leads[l].len())));
+    order.sort_by_key(|&l| std::cmp::Reverse(((0xE0..0xF5).contains(&l) && kinds(&leads[l]) > 1, kinds(&leads[l]), leads[l].len())));
     let mut magic = Box::new([0u64; 256]);
     for l in order {
         let v = &leads[l];
         let (mut best, mut fewest) = (None, usize::MAX);
-        let three = (0xE0..0xF0).contains(&l) && kinds(v) > 1;
+        let three = (0xE0..0xF5).contains(&l) && kinds(v) > 1;
         for &m in if three { &made } else { &cands } {
             round += 1;
             let (mut new, mut ok) = (0, true);

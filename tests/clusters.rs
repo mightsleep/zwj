@@ -88,7 +88,7 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
     }
     // Runs that the way without the kernel takes eight bytes a step, of every length around a step and
     // around the end of a text, alone and with what ends a run after them.
-    for unit in ["a", "я", "한", "中", "aя", "a한中", "ب"] {
+    for unit in ["a", "я", "한", "中", "aя", "a한中", "ب", "😀", "a😀", "𠀀", "🏽"] {
         for n in 0..40 {
             // After a control a mark starts a cluster; a linker with no consonant before it joins nothing.
             for end in ["", "\n", "\u{301}", "🇨🇿", "\r\n", "क\u{94D}ष", "\r\u{301}", "\t\u{93E}", "\u{85}\u{301}", "\u{2028}\u{94D}", "\u{94D}क", "👩\u{200D}👧🏽"] { texts.push(format!("{}{end}{}", unit.repeat(n), unit.repeat(n % 5))); }
