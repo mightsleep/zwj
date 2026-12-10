@@ -105,22 +105,23 @@ machine has, through hakmem, up to the first byte that is not ASCII.
 Every byte of such a run starts a cluster unless it is a CR or follows
 one, so one compare a block is all that is asked.
 
-**The kernel's filter, with NEON.** The filter of the kernel is four
-small tables, and NEON looks a byte up in 64 with one instruction. So
-on aarch64 the way without the kernel asks it too, sixteen bytes a
-step: where no code point of the sixteen is one the rules look at, a
-cluster starts at every code point, and the machine and the words are
-not asked. A text the filter stops is asked less and less often. The
-tests pass under qemu and nothing has been timed on such a machine;
-the same sixteen bytes with the instructions of x86, which only the
-tests use, take Russian, Korean, Japanese and Chinese three to four
-times as fast as the words do and cost a text of marks a hundredth.
+**The kernel's filter.** The filter of the kernel is four small
+tables, and a machine without the kernel can ask them too: NEON looks
+a byte up in 64 with one instruction, and AVX2 in sixteen, so that a
+table is four lookups or eight. Sixteen bytes a step with NEON and
+thirty-two with AVX2: where no code point of them is one the rules look
+at, a cluster starts at every code point, and the machine and the words
+are not asked. A text the filter stops is asked less and less often,
+and pays one compare a step. With AVX2 Russian, Korean and Japanese go
+three times as fast as by the words, Chinese nearly so, Arabic twice;
+Hindi, Tamil and Thai as before. With NEON the tests pass under qemu
+and nothing has been timed.
 
 GB/s on the same machine and texts as below, for `clusters` and a count
-of them, with the vectors held to AVX2, as on a machine the kernel
-cannot run on:
+of them, by the table alone, without the filter, and with the vectors
+of the ASCII runs held to AVX2:
 
-| text | without the kernel | unicode-segmentation |
+| text | by the table | unicode-segmentation |
 |---|---|---|
 | English | 25.5 | 1.06 |
 | Chinese | 2.3 | 0.51 |
@@ -266,8 +267,8 @@ need `ucd/`, and read `corpus/` if it is there.
 
 A release: the crate depends on a [hakmem](https://github.com/mightsleep/hakmem)
 that is not out yet. Streaming with the state carried between calls. A
-kernel for NEON and for AVX2: other machines go by the table, and
-with NEON the kernel's filter is asked first. The filter for AVX2. The
+kernel for NEON and for AVX2: other machines go by the table, with
+the kernel's filter asked first. The
 kernel written on hakmem rather than on raw intrinsics. On aarch64
 the tests pass under qemu, and nothing has been timed there. Word,
 sentence and line breaks are the same kind of machine and are not

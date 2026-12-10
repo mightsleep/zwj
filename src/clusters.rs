@@ -55,7 +55,7 @@ pub struct Segmenter {
     machine: Machine,
     /// Whether the kernel can run here.
     wide: bool,
-    /// Whether the way without the kernel asks the kernel's filter, sixteen bytes a step: with NEON it does.
+    /// Whether the way without the kernel asks the kernel's filter: with NEON and with AVX2 it does.
     filter: bool,
     /// What the way without the kernel tells calm code points by, made when it is first gone.
     soft: std::sync::OnceLock<Soft>,
@@ -157,6 +157,15 @@ fn wide() -> bool {
     false
 }
 
+/// Whether the kernel's filter can be asked on the way without the kernel: with NEON, which every aarch64
+/// has, and with AVX2.
+fn filter() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    cfg!(target_arch = "aarch64")
+}
+
 impl Segmenter {
     /// A segmenter for the machine it is made on. With AVX-512 (VBMI and BITALG) and BMI2 the kernel passes
     /// the text; without them the rules go as a table, eight bytes a step where the text lets them. The
@@ -183,23 +192,24 @@ impl Segmenter {
             table: TABLE,
             machine,
             wide: wide(),
-            filter: cfg!(target_arch = "aarch64"),
+            filter: filter(),
             soft: std::sync::OnceLock::new(),
         }
     }
 
-    /// The same segmenter going without the kernel, whatever the machine has: for the tests and the benches.
+    /// The same segmenter going by the table alone, without the kernel and without its filter, whatever the
+    /// machine has: for the tests and the benches.
     #[doc(hidden)]
     pub fn portable(self) -> Segmenter {
         Segmenter { wide: false, filter: false, ..self }
     }
 
-    /// The same segmenter with the filter asked on the way without the kernel, where the machine can: with
-    /// NEON it is asked anyway, and this is for a machine with the kernel, whose tests and fuzzer are to
-    /// see that way too.
+    /// The same segmenter with the filter asked on the way without the kernel, where the machine can: what
+    /// [`portable`](Self::portable) took away, for the tests and the benches of a machine with the kernel,
+    /// which are to see the way of a machine without it.
     #[doc(hidden)]
     pub fn filtered(self) -> Segmenter {
-        Segmenter { filter: cfg!(target_arch = "aarch64") || wide(), ..self }
+        Segmenter { filter: filter(), ..self }
     }
 
     /// Whether the kernel passes the text here.
@@ -318,6 +328,7 @@ impl Segmenter {
 
     /// [`walked`](Self::walked) into `bits`, which are zeros and a word more than the text has.
     fn walk(&self, text: &str, bits: &mut [u64]) {
+        use crate::filter::STEP;
         const LOW: u64 = 0x0101_0101_0101_0101;
         // A bit of every byte brought together, as the squares of a file are by a multiplication.
         let gather = |x: u64| (x & LOW).wrapping_mul(0x0102_0408_1020_4080) >> 56;
@@ -336,9 +347,11 @@ impl Segmenter {
         }
         let (mut state, mut i) = (0, 0);
         let (mut rest, mut short) = (0usize, 0usize);
-        // The filter is not asked every step of a text it stops: after a stop not for some steps, twice as
-        // many after every stop that follows one soon, and none after sixteen bytes let through.
-        let (mut wait, mut waits) = (0usize, 0usize);
+        // The filter is not asked every step of a text it stops: after a stop not for some bytes, twice as
+        // many after every stop that follows one soon, and none after a step let through. `ask` is the
+        // byte it is next asked at, which no text has where there is no filter: one compare a step is
+        // all a text of marks pays.
+        let (mut ask, mut waits) = (if self.filter { 0 } else { usize::MAX }, 0usize);
         while i < bytes.len() {
             let ch = text[i..].chars().next().unwrap();
             let class = self.class(ch);
@@ -388,31 +401,32 @@ impl Segmenter {
                     i += 8;
                     continue;
                 }
-                // The kernel's filter, sixteen bytes a step: where none of them is of a code point the rules
-                // look at, a cluster starts at every code point. But for the first, which what is before may
-                // reach: a linker, which the sum has. A ZWJ would reach a pictograph, and it is not soft:
-                // the run ends at one, and none is before the sixteen.
-                if self.filter && armed == 0 && i + 18 <= bytes.len() {
-                    if wait > 0 {
-                        wait -= 1;
+                // The kernel's filter, a step of its own at a time: where none of the bytes is of a code point
+                // the rules look at, a cluster starts at every code point. But for the first, which what is
+                // before may reach: a linker, which the sum has. A ZWJ would reach a pictograph, and it is
+                // not soft: the run ends at one, and none is before the step.
+                if i >= ask {
+                    if armed != 0 {
+                        ask = i + 64;
+                    } else if i + STEP + 2 > bytes.len() {
+                        ask = usize::MAX;
+                    // SAFETY: a code point is before `i`, and two bytes more than a step are of the text;
+                    // `filter` is set where the machine has what the filter is compiled for.
+                    } else if let Some(starts) = unsafe { crate::filter::block(bytes.as_ptr().add(i)) } {
+                        mark!(i, u64::from(starts), STEP);
+                        i += STEP;
+                        (passed, waits) = (true, 0);
+                        continue;
                     } else {
-                        // SAFETY: a code point is before `i`, and eighteen bytes from it are of the text;
-                        // `filter` is set where the machine has what the filter is compiled for.
-                        if let Some(starts) = unsafe { crate::filter::block(bytes.as_ptr().add(i)) } {
-                            mark!(i, u64::from(starts), 16);
-                            i += 16;
-                            (passed, waits) = (true, 0);
-                            continue;
-                        }
                         waits = (2 * waits + 1).min(255);
-                        wait = waits;
+                        ask = i + 16 * waits;
                     }
-                }
-                // What the filter let through may end in a code point that is not soft, a control: a mark
-                // after it would stick here. The machine goes on from it.
-                if core::mem::take(&mut passed) {
-                    let last = text[text.floor_char_boundary(i - 1)..].chars().next().unwrap();
-                    if c.kind[self.class(last)] == 0 { break; }
+                    // What the filter let through may end in a code point that is not soft, a control: a
+                    // mark after it would stick here. The machine goes on from it.
+                    if core::mem::take(&mut passed) {
+                        let last = text[text.floor_char_boundary(i - 1)..].chars().next().unwrap();
+                        if c.kind[self.class(last)] == 0 { break; }
+                    }
                 }
                 let kind = |k: usize| {
                     // From the text and not from a copy of it: a word read across two writes of a copy waits for both.

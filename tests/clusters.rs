@@ -172,6 +172,14 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
             }
         }
     }
+    // What the filter lets through after what it stops, at every place of a step of its own: a linker
+    // just before the step reaches the consonant the step starts with, and a control at the end of a step
+    // let through keeps the mark after it apart.
+    for pad in 0..72 {
+        for hard in ["क\u{94D}क", "\u{94D}क", "क\u{94D}\u{93C}क", "\u{85}\u{301}", "\u{2028}\u{94D}क", "\r\n\u{301}", "한\u{301}", "😀\u{200D}😀"] {
+            for calm in ["ж", "中", "a", "😀"] { texts.push(format!("{}{}{hard}{}", "ж".repeat(24), "x".repeat(pad), calm.repeat(50))); texts.push(format!("{}{}{hard}{}", calm.repeat(20 + pad), "ж".repeat(pad % 7), "ж".repeat(40))); }
+        }
+    }
     for f in std::fs::read_dir("corpus").unwrap() { texts.push(std::fs::read_to_string(f.unwrap().path()).unwrap()); }
     for text in &texts {
         let c = slow.clusters(text);
