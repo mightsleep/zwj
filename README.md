@@ -100,21 +100,25 @@ is taken up to the first such byte, by `x & -x` and one subtraction,
 and the machine goes on from there until the text is calm again.
 
 **ASCII.** Sixteen bytes a step with two tests of a word and one write
-to the bitmap.
+to the bitmap; and after sixteen, 64 a step by whatever vectors the
+machine has, through hakmem, up to the first byte that is not ASCII.
+Every byte of such a run starts a cluster unless it is a CR or follows
+one, so one compare a block is all that is asked.
 
 GB/s on the same machine and texts as below, through `clusters`, which
-makes the directory for rank and select as well:
+makes the directory for rank and select as well, and with the vectors
+held to AVX2, as on a machine the kernel cannot run on:
 
 | text | without the kernel | unicode-segmentation |
 |---|---|---|
-| English | 5.2 | 1.06 |
-| Chinese | 2.0 | 0.51 |
-| emoji test | 2.0 | 0.73 |
-| Thai | 1.9 | 0.37 |
-| Arabic | 1.8 | 0.36 |
-| Tamil | 1.7 | 0.28 |
-| Russian | 1.5 | 0.31 |
-| Hindi | 1.5 | 0.20 |
+| English | 18.6 | 1.06 |
+| Chinese | 2.3 | 0.51 |
+| emoji test | 3.4 | 0.73 |
+| Thai | 2.2 | 0.37 |
+| Arabic | 1.9 | 0.36 |
+| Tamil | 1.9 | 0.28 |
+| Russian | 1.6 | 0.31 |
+| Hindi | 1.6 | 0.20 |
 | Japanese | 1.4 | 0.29 |
 | Korean | 1.3 | 0.17 |
 

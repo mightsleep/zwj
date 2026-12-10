@@ -17,7 +17,8 @@ use crate::ucd::{GCBS, INCBS, START, Sym, brk, intern, step};
 use core::ops::Range;
 #[cfg(target_arch = "x86_64")]
 use std::sync::Mutex;
-use hakmem::Words;
+use hakmem::isa::Isa;
+use hakmem::{Lanes, Words};
 
 /// What finds the clusters of a text: the tables, made once, and the way this machine goes by them.
 ///
@@ -105,6 +106,29 @@ impl Machine {
         let next = states.iter().flat_map(|&s| syms.iter().map(move |&x| (s, x))).map(|(s, x)| at(step(s, x)) | (brk(s, x) as u8) << 7).collect();
         Machine { classes: syms.len(), next }
     }
+}
+
+/// How many bytes at the start of `bytes` are ASCII with no CR among them, as far as whole blocks of 64 tell:
+/// the end of a text shorter than a block is not looked at. Every such byte starts a cluster where the byte
+/// before the first is no CR: a letter does, and a control does but for the LF of a CR LF.
+#[inline(always)]
+fn ascii<I: Isa>(cpu: I, bytes: &[u8]) -> usize {
+    let cr = I::U8x64::splat(cpu, b'\r');
+    let mut n = 0;
+    for chunk in bytes.chunks_exact(64) {
+        let v = I::U8x64::load(cpu, chunk);
+        let other = v.or(v.cmp_eq(cr)).to_bitmask();
+        if other != 0 { return n + other.trailing_zeros() as usize; }
+        n += 64;
+    }
+    n
+}
+
+/// [`ascii`] by the vectors of this machine. Out of line: the loop of words is not to pay for a call it makes
+/// once a run.
+#[inline(never)]
+fn ascii_run(bytes: &[u8]) -> usize {
+    hakmem::dispatch!(|cpu| ascii(cpu, bytes))
 }
 
 /// Whether the kernel can run here: it is written for AVX-512 with VBMI and BITALG, and BMI2.
@@ -305,6 +329,18 @@ impl Segmenter {
                     let v = u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap());
                     let more = v | v.wrapping_sub(0x20 * LOW) & !v | (v ^ 0x7F * LOW).wrapping_sub(LOW) & !(v ^ 0x7F * LOW);
                     if more & 0x80 * LOW == 0 {
+                        // Sixteen such bytes say more may follow: 64 a step by whatever vectors the machine
+                        // has, up to the byte that is not ASCII, so that no run is asked about twice. A
+                        // control ends the run there, as a mark after one starts a cluster and the words
+                        // would not know: the machine goes on from it.
+                        let wide = ascii_run(&bytes[i..]);
+                        if wide > 0 {
+                            for k in (0..wide).step_by(64) { mark!(i + k, !0 >> (64 - (wide - k).min(64)), 64); }
+                            i += wide;
+                            armed = 0;
+                            if bytes[i - 1] < 0x20 || bytes[i - 1] == 0x7F { break; }
+                            continue;
+                        }
                         mark!(i, 0xFFFF, 16);
                         armed = 0;
                         i += 16;

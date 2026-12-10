@@ -118,6 +118,16 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
             for end in ["", "\n", "\u{301}", "🇨🇿", "\r\n", "क\u{94D}ष", "\r\u{301}", "\t\u{93E}", "\u{85}\u{301}", "\u{2028}\u{94D}", "\u{94D}क", "👩\u{200D}👧🏽"] { texts.push(format!("{}{end}{}", unit.repeat(n), unit.repeat(n % 5))); }
         }
     }
+    // Runs of ASCII that it takes 64 bytes a step, of every length around a step, with a control at every
+    // place of one and at its end, and what a control changes after it.
+    for n in 0..150 {
+        for inner in ["", "\n", "\t", "\u{7F}", "\r", "\r\n", "\n\r"] {
+            for end in ["", "\u{301}", "\n", "\r\n\u{301}", "\u{94D}क", "é\u{301}", "🇨🇿"] {
+                // With more text after it, or the words are not come back to.
+                for (after, tail) in [(0, ""), (70, ""), (0, "cccccccccccccccccccccccc")] { texts.push(format!("я{}{inner}{}{end}{tail}", "a".repeat(n), "b".repeat(after))); }
+            }
+        }
+    }
     for f in std::fs::read_dir("corpus").unwrap() { texts.push(std::fs::read_to_string(f.unwrap().path()).unwrap()); }
     for text in &texts {
         let c = slow.clusters(text);
