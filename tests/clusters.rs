@@ -137,8 +137,10 @@ fn a_cluster_longer_than_the_bitmap_is_searched_is_found() {
 fn the_rules_as_a_table_answer_as_the_kernel() {
     let slow = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).portable().short_below(0);
     let fast = segmenter();
-    // And the short way of each, which a text of a few hundred bytes goes where it is not told otherwise.
-    let short = [Segmenter::new().portable(), Segmenter::new()];
+    // And the short way of each, which a text of a few hundred bytes goes where it is not told otherwise:
+    // with the kernel, what its filter stops goes by the table or through the kernel by its length, and here
+    // every such text goes each of the two as well.
+    let short = [Segmenter::new().portable(), Segmenter::new(), Segmenter::new().table_below(0), Segmenter::new().table_below(usize::MAX)];
     let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "\r\n", "สวัสดี", "\u{301}", "1\u{FE0F}\u{20E3}", "中文", "ё", "🇩", "\u{600}a", "ᄀ각"];
     let mut seed = 11u64;
     let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };

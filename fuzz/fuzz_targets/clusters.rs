@@ -1,8 +1,8 @@
 //! Any bytes, three ways. Whether they are UTF-8 and how long, against the standard library. Then the
 //! clusters of the text they are, or of the text they are with U+FFFD for what is wrong, by every way the
-//! library has: the short way, the kernel from a copy, the kernel where the text lies, and the way without the kernel. Each
-//! against `unicode-segmentation`, which shares no code with any of them. And its code points and units of
-//! UTF-16 against the standard library's walk.
+//! library has: the short way and each of its routes, the kernel from a copy, the kernel where the text
+//! lies, and the way without the kernel. Each against `unicode-segmentation`, which shares no code with any
+//! of them. And its code points and units of UTF-16 against the standard library's walk.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -11,14 +11,16 @@ use unicode_segmentation::UnicodeSegmentation;
 use zwj::Segmenter;
 use zwj::utf8::{Lengths, lengths, valid};
 
-/// The ways, by name. On a machine the kernel cannot run on the first two are the third.
-static WAYS: LazyLock<[(&str, Segmenter); 5]> = LazyLock::new(|| {
+/// The ways, by name. On a machine the kernel cannot run on those with it are those without.
+static WAYS: LazyLock<[(&str, Segmenter); 7]> = LazyLock::new(|| {
     // The oracle is of the same Unicode, or what it says of a new code point is no witness.
     let (major, minor, patch) = zwj::UNICODE_VERSION;
     assert_eq!(unicode_segmentation::UNICODE_VERSION, (major.into(), minor.into(), patch.into()));
     [
         ("the short way", Segmenter::new()),
         ("the short way without the kernel", Segmenter::new().portable()),
+        ("the short way, through the kernel what its filter stops", Segmenter::new().table_below(0)),
+        ("the short way, by the table what its filter stops", Segmenter::new().table_below(usize::MAX)),
         ("from a copy", Segmenter::new().copy_below(usize::MAX).short_below(0)),
         ("where it lies", Segmenter::new().copy_below(0).short_below(0)),
         ("without the kernel", Segmenter::new().portable().short_below(0)),

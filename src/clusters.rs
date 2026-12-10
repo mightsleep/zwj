@@ -20,6 +20,10 @@ use std::sync::Mutex;
 use hakmem::isa::Isa;
 use hakmem::{Lanes, Words};
 
+/// A short text the kernel's filter stops goes by the table where it has fewer bytes than this: what the
+/// kernel makes for a pass costs more than the table's walk of so few.
+const TABLE: usize = 32;
+
 /// What finds the clusters of a text: the tables, made once, and the way this machine goes by them.
 ///
 /// The clusters of a part of a text need no pass over what is before it. What the rules remember, they
@@ -44,6 +48,9 @@ pub struct Segmenter {
     copy_below: usize,
     /// Texts of this many bytes and fewer go the short way.
     short: usize,
+    /// Of those, the ones the kernel's filter stops go by the table where they have fewer bytes than this.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    table: usize,
     /// The rules as a table, for a machine the kernel cannot run on.
     machine: Machine,
     /// Whether the kernel can run here.
@@ -171,6 +178,7 @@ impl Segmenter {
             resets,
             copy_below: 1 << 14,
             short: FEW,
+            table: TABLE,
             machine,
             wide: wide(),
             soft: std::sync::OnceLock::new(),
@@ -433,8 +441,8 @@ impl Segmenter {
 
     /// The bitmap of a short text, with nothing asked of the allocator and no lock taken: most texts a
     /// program is handed are short. One that is ASCII is told by a look. Another is asked of the kernel's
-    /// filter where it lies, and goes through the kernel from a copy on the stack where the filter stops
-    /// it; or it goes by the table.
+    /// filter where it lies. What the filter stops goes by the table where it has few bytes, and through
+    /// the kernel from a copy on the stack where it has more. Without the kernel all go by the table.
     fn few(&self, text: &str) -> [u64; FEW / 64] {
         let (bytes, mut bits) = (text.as_bytes(), [0u64; FEW / 64]);
         if bytes.iter().all(|&b| b < 0x80 && b != b'\r') {
@@ -449,6 +457,7 @@ impl Segmenter {
             // SAFETY, here and below: `with` saw the features the kernel is compiled for, which is what
             // `wide` says.
             if unsafe { !crate::kernel::calm(&self.k, bytes, &mut bits) } {
+                if bytes.len() < self.table { return self.few_walked(text); }
                 let mut buf = [0u8; BEFORE + FEW + AFTER];
                 buf[BEFORE..BEFORE + bytes.len()].copy_from_slice(bytes);
                 unsafe { crate::kernel::kernel(&self.k, &buf, BEFORE, chunks, &mut bits) };
@@ -457,10 +466,22 @@ impl Segmenter {
             if bytes.len() % 64 != 0 { bits[chunks - 1] &= (1 << (bytes.len() % 64)) - 1; }
             return bits;
         }
-        let mut room = [0u64; FEW / 64 + 1];
+        self.few_walked(text)
+    }
+
+    /// The bitmap of a short text by the table.
+    fn few_walked(&self, text: &str) -> [u64; FEW / 64] {
+        let (mut room, mut bits) = ([0u64; FEW / 64 + 1], [0u64; FEW / 64]);
         self.walk(text, &mut room);
         bits.copy_from_slice(&room[..FEW / 64]);
         bits
+    }
+
+    /// Short texts the kernel's filter stops go by the table where they have fewer bytes than this, and
+    /// through the kernel where they have more: for the measuring of where the one overtakes the other.
+    #[doc(hidden)]
+    pub fn table_below(self, bytes: usize) -> Segmenter {
+        Segmenter { table: bytes, ..self }
     }
 
     /// How many clusters a text has, where no more is asked of it: a text that is ASCII is told by a look

@@ -633,7 +633,7 @@ pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bound
 }
 
 /// The bitmap of a short text where the filter lets every chunk of it through, which is most short texts
-/// that are not ASCII: the filter of [`chunk`] alone, with none of what a pass keeps from chunk to chunk made
+/// that are not ASCII: the filter of `chunk` alone, with none of what a pass keeps from chunk to chunk made
 /// for it, and the text read where it lies. A byte the text has not is not read: the load is masked, and it
 /// is zero. False where the filter stops a chunk, and then `bounds` are not to be used; nor are the bits
 /// past the text.
