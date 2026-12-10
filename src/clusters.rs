@@ -232,7 +232,11 @@ impl Segmenter {
                     u64::from(c.table[((x | !MASK).wrapping_mul(c.magic[x as u8 as usize]) >> (64 - MB)) as usize]) << (8 * k)
                 };
                 let kinds = kind(0) | kind(1) | kind(2) | kind(3) | kind(4) | kind(5) | kind(6) | kind(7);
-                if kinds & LOW != LOW { break; }
+                // The bytes that stop the run, and as A/B bitboards take a ray up to its first blocker, the bytes
+                // below the first of them: no byte changes what is below it, so they are taken and the machine
+                // goes on from the blocker, which is a lead, as a continuation is soft.
+                let stop = !kinds & LOW;
+                let below = (stop & stop.wrapping_neg()).wrapping_sub(1);
                 // The kernel's sum with the bytes left where they are: a byte that lets a linker through is all
                 // ones, so one more runs through the whole of it and into the next byte. What a vector keeps
                 // apart a word carries across, and one multiplication at the end brings the answer together.
@@ -242,7 +246,13 @@ impl Segmenter {
                 let (sum, d1) = lnk.overflowing_add(pass * 0xFF);
                 let (sum, d2) = sum.overflowing_add(armed);
                 armed = u64::from(d1 | d2);
-                mark!(i, gather(first & !(kinds >> 1) & !(sum & !pass & kinds >> 4)));
+                let starts = gather(first & !(kinds >> 1) & !(sum & !pass & kinds >> 4));
+                if stop != 0 {
+                    mark!(i, starts & gather(below));
+                    i += stop.trailing_zeros() as usize / 8;
+                    break;
+                }
+                mark!(i, starts);
                 i += 8;
             }
             // A word ends where it ends: on to the start of a code point.
