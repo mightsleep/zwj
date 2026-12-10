@@ -29,6 +29,8 @@ pub struct Segmenter {
     machine: Machine,
     /// Whether the kernel can run here.
     wide: bool,
+    /// What the way without the kernel tells calm code points by, made when it is first gone.
+    calm: std::sync::OnceLock<Calm>,
     /// What a pass works in, kept from one text to the next. A lock that
     /// is never waited for: a call that finds it taken works in its own.
     kept: Mutex<Bufs>,
@@ -103,18 +105,134 @@ impl Segmenter {
     /// by the rules as a table. The answers of [`new`](Self::new), slower.
     pub fn portable(t: Tables) -> Segmenter {
         let (k, resets, machine) = (crate::kernel::Tables::from_classes(&t), resets(&t.names), Machine::new(&t.names));
-        Segmenter { t, k, resets, copy_below: 1 << 14, machine, wide: false, kept: Mutex::new(Bufs::default()) }
+        Segmenter { t, k, resets, copy_below: 1 << 14, machine, wide: false, calm: std::sync::OnceLock::new(), kept: Mutex::new(Bufs::default()) }
     }
 
-    /// A bit at every byte of `text` where a cluster starts, a code point a step.
-    fn walked(&self, text: &str) -> Vec<u64> {
-        let mut bits = vec![0u64; text.len().div_ceil(64)];
-        let mut state = 0;
-        for (i, c) in text.char_indices() {
-            let to = self.machine.next[state * self.machine.classes + self.class(c)];
-            bits[i / 64] |= u64::from(to >> 7) << (i % 64);
-            state = usize::from(to & 0x7F);
+    /// The code points that are calm, and what tells them from bytes. After a calm code point a cluster
+    /// starts at any calm one, and the machine forgets what was before: so a run of them needs no machine.
+    /// Worked out from the table: the classes that forget, less the smaller class of every two that join.
+    fn calm(&self) -> Calm {
+        let (m, n) = (&self.machine, self.machine.classes);
+        let after = |c: usize| usize::from(m.next[c] & 0x7F);
+        let mut size = vec![0usize; n];
+        for &r in &self.t.block_row { for &c in &self.t.rows[r as usize] { size[c as usize] += 1; } }
+        let mut class: Vec<bool> = self.resets.clone();
+        loop {
+            let pair = (0..n).flat_map(|a| (0..n).map(move |b| (a, b))).find(|&(a, b)| class[a] && class[b] && m.next[after(a) * n + b] >> 7 == 0);
+            let Some((a, b)) = pair else { break };
+            class[if size[a] < size[b] { a } else { b }] = false;
         }
+        let mut c = Calm { points: Box::new([0; 1024]), lead: [0; 256], pairs: Box::new([0; 1024]) };
+        for b in 0..1024 { for (i, &x) in self.t.rows[self.t.block_row[b] as usize].iter().enumerate() { c.points[b] |= u64::from(class[x as usize]) << i; } }
+        let all = |b: usize| c.points[b] == !0;
+        for b in 0..256usize {
+            c.lead[b] = match b { 0..0x80 => (c.points[b >> 6] >> (b & 63) & 1) as u8, 0x80..0xC0 => 1, 0xC0..0xE0 => all(b & 0x1F) as u8, 0xE0..0xF0 => ((b & 0xF) << 6..((b & 0xF) << 6) + 64).all(all) as u8, _ => 0 };
+        }
+        for p in 0..65536usize {
+            let (b0, b1) = (p & 0xFF, p >> 8);
+            let whole = match b0 {
+                0..0x80 => c.lead[b0] == 1,
+                0x80..0xC0 => true,
+                // Two bytes are the code point but for its top bits.
+                0xC0..0xE0 => c.points[b0 & 0x1F] >> (b1 & 0x3F) & 1 == 1,
+                0xE0..0xF0 => all((b0 & 0xF) << 6 | b1 & 0x3F),
+                _ => false,
+            };
+            c.pairs[p / 64] |= u64::from(whole) << (p % 64);
+        }
+        c
+    }
+
+    /// A bit at every byte of `text` where a cluster starts. A code point a step by the machine; but a
+    /// run of calm code points is told by its bytes, eight of them a step where all eight are calm, with
+    /// no code point made of them and no branch on one.
+    fn walked(&self, text: &str) -> Vec<u64> {
+        const LOW: u64 = 0x0101_0101_0101_0101;
+        let c = self.calm.get_or_init(|| self.calm());
+        let (bytes, m) = (text.as_bytes(), &self.machine);
+        let bit = |set: &[u64; 1024], i: usize| set[i / 64] >> (i % 64) & 1 == 1;
+        let mut bits = vec![0u64; text.len().div_ceil(64) + 1];
+        // The word of the bitmap being written, kept out of the array until it is full.
+        let (mut acc, mut at) = (0u64, 0usize);
+        macro_rules! mark {
+            ($i:expr, $m:expr) => {{
+                let (w, b, m): (usize, usize, u64) = ($i / 64, $i % 64, $m);
+                if w != at { bits[at] |= acc; acc = 0; at = w; }
+                acc |= m << b;
+                if b > 56 { bits[w + 1] |= m.checked_shr(64 - b as u32).unwrap_or(0); }
+            }};
+        }
+        let (mut state, mut i) = (0, 0);
+        let (mut wait, mut tries) = (0usize, 0u32);
+        let (mut rest, mut short) = (0usize, 0usize);
+        while i < bytes.len() {
+            let ch = text[i..].chars().next().unwrap();
+            let to = m.next[state * m.classes + self.class(ch)];
+            mark!(i, u64::from(to >> 7));
+            state = usize::from(to & 0x7F);
+            i += ch.len_utf8();
+            // A text whose runs are short is not asked for one at every code point: the machine alone for twice
+            // as many code points after every short run, and for none after a long one.
+            if rest > 0 { rest -= 1; continue; }
+            if ch as usize >= 0x10000 || c.points[ch as usize >> 6] >> (ch as usize & 63) & 1 == 0 { continue; }
+            // The run: every code point of it starts a cluster.
+            let from = i;
+            while i < bytes.len() {
+                if wait == 0 && i + 10 <= bytes.len() {
+                    let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+                    // No top bit, none under 0x20, none 0x7F: the tests of bytes in a word, as on a chessboard.
+                    let under = w.wrapping_sub(0x20 * LOW) & !w;
+                    let del = (w ^ 0x7F * LOW).wrapping_sub(LOW) & !(w ^ 0x7F * LOW);
+                    let mut calm = (w | under | del) & 0x80 * LOW == 0;
+                    let mut starts = 0xFF;
+                    if !calm {
+                        // The bytes that are not continuations, a bit a byte, brought together by a
+                        // multiplication as the squares of a file are.
+                        starts = (!(w >> 7 & !(w >> 6)) & LOW).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+                        if w & w << 1 & w << 2 & 0x80 * LOW == 0 {
+                            // No lead of three bytes: by the bytes one by one, the lead says it all.
+                            calm = w.to_le_bytes().iter().fold(1, |ok, &x| ok & c.lead[x as usize]) == 1;
+                        }
+                        if !calm {
+                            // By a byte and the next: a code point of two bytes, the block of one of three.
+                            let two = |k: usize| if k < 7 { (w >> (8 * k)) as usize & 0xFFFF } else { (w >> 56) as usize | (bytes[i + 8] as usize) << 8 };
+                            let pairs = |k: usize| c.pairs[two(k) / 64] >> (two(k) % 64);
+                            calm = pairs(0) & pairs(1) & pairs(2) & pairs(3) & pairs(4) & pairs(5) & pairs(6) & pairs(7) & 1 == 1;
+                        }
+                    }
+                    if calm {
+                        mark!(i, starts);
+                        i += 8;
+                        tries = 0;
+                        continue;
+                    }
+                    // A text that words are not let through in is not asked every code point: twice as long a
+                    // wait after every word that was not.
+                    tries = (tries + 1).min(8);
+                    wait = 1usize << tries;
+                }
+                wait = wait.saturating_sub(1);
+                // A word ends where it ends: on to the start of a code point.
+                while i < bytes.len() && bytes[i] & 0xC0 == 0x80 { i += 1; }
+                if i == bytes.len() { break; }
+                let b0 = bytes[i] as usize;
+                let (calm, len) = match b0 {
+                    0..0x80 => (c.lead[b0] == 1, 1),
+                    0x80..0xE0 => (bit(&c.pairs, b0 | (bytes[i + 1] as usize) << 8), 2),
+                    0xE0..0xF0 => (c.points[(b0 & 0xF) << 6 | bytes[i + 1] as usize & 0x3F] >> (bytes[i + 2] & 0x3F) & 1 == 1, 3),
+                    _ => (false, 4),
+                };
+                if !calm { break; }
+                mark!(i, 1);
+                i += len;
+            }
+            // Where the machine is after the run: where the last code point of it leaves any state.
+            short = if i - from < 16 { (2 * short + 1).min(255) } else { 0 };
+            rest = short;
+            if i > from { state = usize::from(m.next[self.class(text[..i].chars().next_back().unwrap())] & 0x7F); }
+        }
+        bits[at] |= acc;
+        bits.truncate(text.len().div_ceil(64));
         bits
     }
 
@@ -265,6 +383,14 @@ impl Segmenter {
             return (start, Pieces::from_bits(&text[start..end], words.collect()));
         }
     }
+}
+
+/// The calm code points of the BMP, a bit each, 64 a block; the bytes that are calm whatever follows them;
+/// and the pairs of a byte and the next that are calm whatever follows those.
+struct Calm {
+    points: Box<[u64; 1024]>,
+    lead: [u8; 256],
+    pairs: Box<[u64; 1024]>,
 }
 
 /// A text and where its clusters start.

@@ -86,6 +86,13 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
         while text.len() < len { text.push_str(parts[rnd(parts.len() as u64) as usize]); }
         texts.push(text);
     }
+    // Runs that the way without the kernel takes eight bytes a step, of every length around a step and
+    // around the end of a text, alone and with what ends a run after them.
+    for unit in ["a", "я", "한", "中", "aя", "a한中", "ب"] {
+        for n in 0..40 {
+            for end in ["", "\n", "\u{301}", "🇨🇿", "\r\n", "क\u{94D}ष"] { texts.push(format!("{}{end}{}", unit.repeat(n), unit.repeat(n % 5))); }
+        }
+    }
     for f in std::fs::read_dir("corpus").unwrap() { texts.push(std::fs::read_to_string(f.unwrap().path()).unwrap()); }
     for text in &texts {
         let c = slow.clusters(text);
