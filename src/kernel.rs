@@ -13,8 +13,13 @@
 //! a chunk with no code point in its interval has its boundaries at the
 //! starts of its code points. Exact for every script, with no state.
 //!
-//! A chunk with a jamo is left to another pass: the kernel says so, a bit
-//! a chunk.
+//! Hangul is told by its bytes. A syllable is three phases, and a class
+//! starts at one and ends at one: L 0 to 0, V 1 to 1, T 2 to 2, LV 0 to 1,
+//! LVT 0 to 2. Two neighbours are one cluster where the right one starts
+//! at the phase the left one ends at, or the next. All of it but five
+//! vowels is three bytes, so the neighbour on the left is three bytes
+//! back. And LV from LVT is a sum of bytes: a syllable is LV where its
+//! number is a multiple of 28, and 4096 and 64 are both 8 modulo 28.
 use core::arch::x86_64::*;
 use std::collections::BTreeMap;
 
@@ -28,6 +33,22 @@ const STICK: u8 = 1; const GATE: u8 = 2; const LNK: u8 = 4; const CONS: u8 = 8; 
 const GEXT: u8 = 64;
 // Of a page of four-byte code points, asked by the third byte: the block of that byte has rows of its own.
 const DEEP: u8 = 128;
+
+/// The phases a code point of Hangul starts and ends at, by its number alone.
+fn hangul(c: u32) -> Option<(u8, u8)> {
+    match c {
+        0x1100..=0x115F | 0xA960..=0xA97C => Some((0, 0)),
+        0x1160..=0x11A7 | 0xD7B0..=0xD7C6 | 0x16D63 | 0x16D67..=0x16D6A => Some((1, 1)),
+        0x11A8..=0x11FF | 0xD7CB..=0xD7FB => Some((2, 2)),
+        0xAC00..=0xD7A3 => Some((0, if (c - 0xAC00) % 28 == 0 { 1 } else { 2 })),
+        _ => None,
+    }
+}
+/// LV from LVT. With `x0`, `x1`, `x2` the bits of the three bytes, a syllable is LV where `x2` is a
+/// multiple of 4 and `x2 / 4 + 2 * (x0 + x1)` is 4 modulo 7. One table says the residue the sum asks
+/// for, a bit of seven; the other the residue the last byte has, or nothing.
+const LV_SUM: [u8; 128] = { let mut t = [0u8; 128]; let mut u = 0; while u < 128 { t[u] = 1 << ((4 + 7 * 40 - 2 * u) % 7); u += 1; } t };
+const LV_LAST: [u8; 64] = { let mut t = [0u8; 64]; let mut x = 0; while x < 64 { if x % 4 == 0 { t[x] = 1 << (x / 4 % 7); } x += 1; } t };
 
 /// The tables of the kernel, from the properties of every code point.
 pub struct Tables {
@@ -82,6 +103,11 @@ impl Tables {
 
     /// From the properties of every code point, as [`crate::ucd::props`] reads them.
     pub fn new(p: &[Sym]) -> Tables {
+        // Hangul is told by its bytes: the ranges are written down, and here they are the data's.
+        for c in 0..0x110000 {
+            let want = match p[c].gcb { "L" => Some((0, 0)), "V" => Some((1, 1)), "T" => Some((2, 2)), "LV" => Some((0, 1)), "LVT" => Some((0, 2)), _ => None };
+            assert_eq!(hangul(c as u32), want, "U+{c:04X}");
+        }
         let left = |c: usize| matches!(p[c].gcb, "Extend" | "SpacingMark" | "ZWJ");
         let kinds = |c: usize| {
             let (s, mut k) = (&p[c], 0u8);
@@ -246,7 +272,7 @@ impl Block {
 }
 /// The two blocks last seen, by name and not by number: so they stay in registers.
 #[derive(Clone, Copy)]
-struct Seen { a: Block, b: Block, armed: bool, join: u64, odd: u64, ctl: bool, pre: bool, fast: bool, prev: bool, until: *const u8, step: usize }
+struct Seen { a: Block, b: Block, armed: bool, join: u64, odd: u64, ctl: bool, pre: bool, jam: bool, fast: bool, prev: bool, until: *const u8, step: usize }
 
 /// A chunk with all its ways gone: the emoji's, a new block's. Not inlined: what it needs stays its own.
 #[cold]
@@ -313,7 +339,8 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, boo
         let (prep, nctl) = { let c = ask!(CTRL); (c & gate, c & !gate) };
         let starts = _mm512_cmpgt_epi8_mask(v0, b(0xBF));       // as signed bytes: all but 0x80..0xBF
         let mut join = carried;
-        let (mut spec, zwj) = (0, zraw);
+        // The jamo, by their gate: of three bytes, and the five vowels of four.
+        let (mut jam, zwj) = (0, zraw);
         // Of the code points whose own block was asked: linker, consonant, a conjunct's mark, flag, Extend.
         let (mut dl, mut dc) = (0u64, 0u64);
         let (mut di, mut dg, dr): (u64, u64, u64);
@@ -349,7 +376,7 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, boo
             // A bit a code point, so that a run is a run of bits; then as the backslashes of a string are told
             // apart, the ones that escape from the ones escaped; then a bit a byte again.
             let ri = dr;
-            spec |= gate & !zwj & !ri & !(prep | dp);
+            jam |= gate & !zwj & !ri & !(prep | dp);
             {
                 const ODD: u64 = 0xAAAA_AAAA_AAAA_AAAA;
                 let r = _pext_u64(ri, starts);
@@ -451,7 +478,45 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, boo
         // The first code point of the chunk, a mark, after a control that is not ASCII and that began in a chunk gone
         // the fast way: nobody saw the control.
         if seen.prev { let first = starts & starts.wrapping_neg(); if stick & first != 0 && has(&k.t.cp_ctrl, decode(back(p.add(first.trailing_zeros() as usize)))) { gone &= !first; } }
-        (starts & !gone & !crlf & !join, spec != 0)
+        // Hangul. The classes from the bytes, of the code points that start here and of the ones three
+        // bytes back; the right one starts where the left one ends, or a phase on.
+        if (jam != 0) | seen.jam {
+            let classes = |a0: __m512i, a1: __m512i, a2: __m512i| {
+                let eq = |m: u64, v: __m512i, x: u8| _mm512_mask_cmpeq_epi8_mask(m, v, b(x));
+                let within = |m: u64, v: __m512i, lo: u8, hi: u8| _mm512_mask_cmple_epu8_mask(_mm512_mask_cmpge_epu8_mask(m, v, b(lo)), v, b(hi));
+                // Three bytes of a code point, and the low byte of its number.
+                let three = _mm512_cmplt_epi8_mask(a1, b(0xC0)) & _mm512_cmplt_epi8_mask(a2, b(0xC0));
+                let low = _mm512_or_si512(_mm512_and_si512(_mm512_slli_epi16(a1, 6), b(0xC0)), _mm512_and_si512(a2, b(0x3F)));
+                // U+1100..11FF, U+A960..A97C, U+D780..D7FF.
+                let (e1, ea, ed) = (eq(eq(three, a0, 0xE1), _mm512_and_si512(a1, b(0xFC)), 0x84), eq(eq(three, a0, 0xEA), a1, 0xA5), eq(eq(three, a0, 0xED), _mm512_and_si512(a1, b(0xFE)), 0x9E));
+                let l = within(e1, low, 0x00, 0x5F) | within(ea, a2, 0xA0, 0xBC);
+                let v = within(e1, low, 0x60, 0xA7) | within(ed, low, 0xB0, 0xC6);
+                let t = within(e1, low, 0xA8, 0xFF) | within(ed, low, 0xCB, 0xFB);
+                // U+AC00..D7A3, and which of them are LV.
+                let d = eq(three, a0, 0xED);
+                let syl = _mm512_mask_cmpge_epu8_mask(eq(three, a0, 0xEA), a1, b(0xB0)) | eq(three, a0, 0xEB) | eq(three, a0, 0xEC) | _mm512_mask_cmplt_epu8_mask(d, a1, b(0x9E)) | within(eq(d, a1, 0x9E), a2, 0x80, 0xA3);
+                let sum = _mm512_add_epi8(_mm512_and_si512(a0, b(0x0F)), _mm512_and_si512(a1, b(0x3F)));
+                let asks = _mm512_permutex2var_epi8(_mm512_loadu_si512(LV_SUM.as_ptr().cast()), sum, _mm512_loadu_si512(LV_SUM.as_ptr().add(64).cast()));
+                let has = _mm512_permutexvar_epi8(a2, _mm512_loadu_si512(LV_LAST.as_ptr().cast()));
+                let lv = _mm512_mask_test_epi8_mask(syl, asks, has);
+                (l, v, t, lv, syl & !lv)
+            };
+            let (l, v, t, lv, lvt) = classes(v0, v1, v2);
+            let (pl, pv, pt, plv, plvt) = classes(ld(-3), ld(-2), before);
+            join |= (pl & (l | v | lv | lvt)) | ((pv | plv) & (v | t)) | ((pt | plvt) & t);
+            // The vowels of four bytes, one by one: the code point before, and the one after.
+            let mut four = jam & f0;
+            while four != 0 {
+                let i = four.trailing_zeros() as usize; four &= four - 1;
+                let q = p.add(i);
+                if q > k.start && hangul(decode(back(q))).is_some_and(|(_, end)| end <= 1) { join |= 1 << i; }
+                if hangul(decode(q.add(4))).is_some_and(|(start, _)| start >= 1) { if i + 4 < 64 { join |= 1 << (i + 4); } else { seen.join |= 1 << (i + 4 - 64); } }
+            }
+            // A chunk that ends with a jamo: the next chunk is not the filter's.
+            seen.jam = (l | v | t) >> 61 != 0;
+            if seen.jam && seen.until < p.add(128) { seen.until = p.add(128); }
+        }
+        (starts & !gone & !crlf & !join, false)
     }
 }
 
@@ -496,7 +561,7 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> (u64, bool) {
         seen.prev = prev;
         let z = _mm512_ternarylogic_epi64(_mm512_xor_si512(v0, b(0xE2)), _mm512_xor_si512(v1, b(0x80)), _mm512_xor_si512(v2, b(0x8D)), 0xFE);
         let emo = _mm512_testn_epi8_mask(_mm512_min_epu8(z, _mm512_andnot_si512(v0, b(0xF0))), b(0xFF)) != 0;
-        if emo | seen.ctl | seen.pre { return whole(k, seen, p, carried); }
+        if emo | seen.ctl | seen.pre | seen.jam { return whole(k, seen, p, carried); }
         let live = _mm512_testn_epi8_mask(whose, b(0xFF));
         let mut eq0 = _mm512_mask_cmpeq_epi8_mask(live, slot, seen.a.slot);
         let mut eq1 = _mm512_mask_cmpeq_epi8_mask(live, slot, seen.b.slot);
@@ -550,19 +615,18 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> (u64, bool) {
 
 
 /// The boundaries of the chunks `0..chunks` of the text at `buf[before..]`, a bit a byte into `bounds`,
-/// and into `good` a bit a chunk: whether the chunk is the kernel's. One that is not has a jamo,
-/// and its bits and those of the chunk after it are not to be used.
+/// and into `good` a bit a chunk: whether the chunk is the kernel's. Every chunk is.
 ///
-/// Reads 4 bytes before the text and, after the last chunk, 6 bytes. What the bytes before the text
+/// Reads 4 bytes before the text and, after the last chunk, 8 bytes. What the bytes before the text
 /// are matters to the bit of byte 0 alone.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
 pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bounds: &mut [u64], good: &mut [u64]) {
-    assert!(before >= 4 && buf.len() >= before + 64 * chunks + 6 && bounds.len() >= chunks && good.len() >= chunks.div_ceil(64));
+    assert!(before >= 4 && buf.len() >= before + 64 * chunks + 8 && bounds.len() >= chunks && good.len() >= chunks.div_ceil(64));
     unsafe {
         let two = |a: &[u8; 128]| [_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(a.as_ptr().add(64).cast())];
         let k = K { t, start: buf.as_ptr().add(before), lo: two(&t.lo), len: two(&t.len), g: _mm512_loadu_si512(t.g.as_ptr().cast()), v: two(&t.v) };
         let none = Block { slot: _mm512_set1_epi8(-1), props: _mm512_setzero_si512(), row: [_mm512_setzero_si512(); 5], indic: false, idle: 0 };
-        let mut seen = Seen { a: none, b: none, armed: false, join: 0, odd: 0, ctl: false, pre: false, fast: false, prev: false, until: core::ptr::null(), step: 0 };
+        let mut seen = Seen { a: none, b: none, armed: false, join: 0, odd: 0, ctl: false, pre: false, jam: false, fast: false, prev: false, until: core::ptr::null(), step: 0 };
         let text = buf.as_ptr().add(before);
         for (w, word) in good.iter_mut().enumerate().take(chunks.div_ceil(64)) {
             let mut bits = 0u64;

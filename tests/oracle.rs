@@ -294,6 +294,30 @@ fn prepend_takes_the_boundary_after_it() {
     }
 }
 
+/// Hangul, as jamo and as syllables and as both: every pair of the five
+/// classes, of each block that has them and of the vowels of four bytes,
+/// at every offset in a chunk and across its end, with a mark and with
+/// nothing between. And the kernel takes every chunk itself.
+#[test]
+fn hangul_joins_by_its_phases() {
+    let Some(k) = kernel() else { return };
+    let of = ["\u{1100}", "\u{115F}", "\u{A960}", "\u{A97C}", "\u{1160}", "\u{11A7}", "\u{D7B0}", "\u{D7C6}", "\u{16D63}", "\u{16D6A}", "\u{11A8}", "\u{11FF}", "\u{D7CB}", "\u{D7FB}",
+        "\u{AC00}", "\u{AC1C}", "\u{D788}", "\u{AC01}", "\u{B300}", "\u{C000}", "\u{D7A3}", "\u{D79D}"];
+    for a in of {
+        for b in of {
+            for (pad, fill) in (0..70).flat_map(|pad| ["x", "한", "中"].map(|f| (pad, f))) {
+                for between in ["", "\u{301}"] {
+                    let text = format!("{}{a}{between}{b}{b}{a}{}", fill.repeat(58 + pad), "y".repeat(200));
+                    assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "{a:?} {between:?} {b:?} after {} of {fill}", 58 + pad);
+                    let (mut bf, mut stretches) = (bufs(&text), 0);
+                    unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, &text, &mut bf, &mut Stats::default(), &mut Cache::new(), &mut stretches) };
+                    assert_eq!(stretches, 0, "{a:?} {b:?} after {} of {fill}: left to the passes", 58 + pad);
+                }
+            }
+        }
+    }
+}
+
 /// Long stretches the kernel takes, of every UTF-8 length and with the line
 /// ends in them, and between them short ones of anything: every way into a
 /// stretch and out of it, at every byte of a chunk.
@@ -468,9 +492,9 @@ fn padding_is_read_not_trusted() {
         if let Some(w) = bits.first_mut() { *w |= 1; }
         bits
     };
-    let fronts: [&[u8]; 8] = [b"abcd", b"abc\r", &[b'a', 0xE2, 0x80, 0x8D], &[0xF0, 0x9F, 0x87, 0xA8], &[b'a', b'a', 0xCC, 0x81], &[b'a', 0xE0, 0xA5, 0x8D], &[0xF0, 0x9F, 0x9A, 0x80], &[0x81, 0xE2, 0x80, 0x8D]];
+    let fronts: [&[u8]; 9] = [&[b'a', b'a', 0xE1, 0x84], b"abcd", b"abc\r", &[b'a', 0xE2, 0x80, 0x8D], &[0xF0, 0x9F, 0x87, 0xA8], &[b'a', b'a', 0xCC, 0x81], &[b'a', 0xE0, 0xA5, 0x8D], &[0xF0, 0x9F, 0x9A, 0x80], &[0x81, 0xE2, 0x80, 0x8D]];
     let backs: [&[u8]; 8] = [b"abcd", b"\n", &[0xCC, 0x81], &[0xE2, 0x80, 0x8D, 0xF0, 0x9F, 0x9A, 0x80], &[0xF0, 0x9F, 0x87, 0xA8], &[0xE1, 0x85, 0xA1], &[0xE0, 0xA5, 0x8D, 0xE0, 0xA4, 0x95], &[0xF0, 0x9F, 0x8F, 0xBD]];
-    let parts = ["word ", "e\u{301}", "🇨🇿", "🇩", "👩🏽\u{200D}🚀", "👩\u{200D}", "क\u{94D}ष", "क\u{94D}", "한", "ᄀ", "\r", "\n", "\u{301}", "\u{200D}", "🚀", "中文", "\u{600}"];
+    let parts = ["word ", "e\u{301}", "🇨🇿", "🇩", "👩🏽\u{200D}🚀", "👩\u{200D}", "क\u{94D}ष", "क\u{94D}", "한", "ᄀ", "\u{1161}", "\r", "\n", "\u{301}", "\u{200D}", "🚀", "中文", "\u{600}"];
     let mut seed = 21u64;
     let mut rnd = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
     let mut texts = Vec::new();
