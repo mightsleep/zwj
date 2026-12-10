@@ -7,43 +7,88 @@
 /// first and its length less one: 64, 128, 128 and 128 bytes.
 pub const BYTES: &[u8; 448] = include_bytes!("filter.bin");
 
-/// The bitmap of a short text where the filter lets all of it through, which is most short texts that are
-/// not ASCII: sixteen bytes a step, a lookup of 64 for the key and three of 128 for the slot. False where
-/// the filter stops, and then `bounds` are not to be used; nor are the bits past the text. `bounds` come
-/// in zero.
+/// Sixteen bytes of a text asked of the filter: where its code points start, a bit a byte, or nothing
+/// where one of them may be a code point the rules look at. A CR LF across the first byte is told too. A
+/// code point that began before the sixteen was the matter of whoever passed its lead.
+///
+/// # Safety
+///
+/// The byte before `p` and the eighteen from it are read.
 #[cfg(target_arch = "aarch64")]
-pub fn calm(text: &[u8], bounds: &mut [u64; crate::pieces::FEW / 64]) -> bool {
+#[inline(always)]
+pub(crate) unsafe fn block(p: *const u8) -> Option<u16> {
     use core::arch::aarch64::*;
-    assert!(text.len() <= crate::pieces::FEW);
-    // A byte before the text and two after it are asked: the text stands among zeros.
-    let mut buf = [0u8; 1 + crate::pieces::FEW + 18];
-    buf[1..1 + text.len()].copy_from_slice(text);
-    // SAFETY: NEON is of every aarch64 this is compiled for. The loads are of the tables, which are 448
-    // bytes, and of sixteen bytes from at most three past a multiple of sixteen below the text's length.
+    // SAFETY: NEON is of every aarch64 this is compiled for; the tables are 448 bytes.
     unsafe {
         let b = |x: u8| vdupq_n_u8(x);
         let two = |at: usize| [vld1q_u8_x4(BYTES.as_ptr().add(at)), vld1q_u8_x4(BYTES.as_ptr().add(at + 64))];
         let (g, v, lo, len) = (vld1q_u8_x4(BYTES.as_ptr()), two(64), two(192), two(320));
+        let (before, v0, v1, v2) = (vld1q_u8(p.sub(1)), vld1q_u8(p), vld1q_u8(p.add(1)), vld1q_u8(p.add(2)));
+        // A lead of two bytes is its own key; of three and four the byte after is added.
+        let lead = vcltq_u8(v0, b(0xE0));
+        let key = vqtbl4q_u8(g, vandq_u8(v0, b(63)));
+        let slot = vandq_u8(vbslq_u8(lead, key, vaddq_u8(key, v1)), b(0x7F));
+        let last = vbslq_u8(lead, v1, v2);
+        // A lookup of 128: an index past a table of 64 is zero of it.
+        let of = |t: &[uint8x16x4_t; 2]| vorrq_u8(vqtbl4q_u8(t[0], slot), vqtbl4q_u8(t[1], vsubq_u8(slot, b(64))));
+        // A byte is zero where a code point may be one the rules look at: the slot is its lead's, and its
+        // last byte is in the slot's interval.
+        let stopped = vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0));
+        if vminvq_u8(stopped) == 0 { return None; }
+        let crlf = vandq_u8(vceqq_u8(before, b(13)), vceqq_u8(v0, b(10)));
         let weights = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
-        for at in (0..text.len()).step_by(16) {
-            let p = buf.as_ptr().add(at);
-            let (before, v0, v1, v2) = (vld1q_u8(p), vld1q_u8(p.add(1)), vld1q_u8(p.add(2)), vld1q_u8(p.add(3)));
-            // A lead of two bytes is its own key; of three and four the byte after is added.
-            let lead = vcltq_u8(v0, b(0xE0));
-            let key = vqtbl4q_u8(g, vandq_u8(v0, b(63)));
-            let slot = vandq_u8(vbslq_u8(lead, key, vaddq_u8(key, v1)), b(0x7F));
-            let last = vbslq_u8(lead, v1, v2);
-            // A lookup of 128: an index past a table of 64 is zero of it.
-            let of = |t: &[uint8x16x4_t; 2]| vorrq_u8(vqtbl4q_u8(t[0], slot), vqtbl4q_u8(t[1], vsubq_u8(slot, b(64))));
-            // A byte is zero where a code point may be one the rules look at: the slot is its lead's, and
-            // its last byte is in the slot's interval.
-            let stopped = vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0));
-            if vminvq_u8(stopped) == 0 { return false; }
-            let crlf = vandq_u8(vceqq_u8(before, b(13)), vceqq_u8(v0, b(10)));
-            let starts = vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(v0), vdupq_n_s8(-65)), crlf), weights);
-            let bits = vaddv_u8(vget_low_u8(starts)) as u64 | (vaddv_u8(vget_high_u8(starts)) as u64) << 8;
-            bounds[at / 64] |= bits << (at % 64);
-        }
+        let starts = vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(v0), vdupq_n_s8(-65)), crlf), weights);
+        Some(vaddv_u8(vget_low_u8(starts)) as u16 | (vaddv_u8(vget_high_u8(starts)) as u16) << 8)
+    }
+}
+
+/// The same with the kernel's own instructions, sixteen bytes of their sixty-four: for the tests and the
+/// fuzzer of a machine that has the kernel, which ask the way without it with the filter in.
+///
+/// # Safety
+///
+/// As above, and the machine has AVX-512 with VBMI.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+pub(crate) unsafe fn block(p: *const u8) -> Option<u16> {
+    use core::arch::x86_64::*;
+    unsafe {
+        let b = |x: u8| _mm512_set1_epi8(x as i8);
+        let at = |d: isize| _mm512_zextsi128_si512(_mm_loadu_si128(p.offset(d).cast()));
+        let two = |at: usize| [_mm512_loadu_si512(BYTES.as_ptr().add(at).cast()), _mm512_loadu_si512(BYTES.as_ptr().add(at + 64).cast())];
+        let (g, v, lo, len) = (_mm512_loadu_si512(BYTES.as_ptr().cast()), two(64), two(192), two(320));
+        let (before, v0, v1, v2) = (at(-1), at(0), at(1), at(2));
+        let lead = _mm512_cmplt_epu8_mask(v0, b(0xE0));
+        let key = _mm512_permutexvar_epi8(v0, g);
+        let slot = _mm512_and_si512(_mm512_mask_add_epi8(key, !lead, key, v1), b(0x7F));
+        let last = _mm512_mask_blend_epi8(lead, v2, v1);
+        let of = |t: &[__m512i; 2]| _mm512_permutex2var_epi8(t[0], slot, t[1]);
+        let stopped = _mm512_or_si512(_mm512_subs_epu8(_mm512_sub_epi8(last, of(&lo)), of(&len)), _mm512_xor_si512(of(&v), v0));
+        if _mm512_testn_epi8_mask(stopped, b(0xFF)) as u16 != 0 { return None; }
+        let crlf = _mm512_testn_epi8_mask(_mm512_or_si512(_mm512_xor_si512(before, b(13)), _mm512_xor_si512(v0, b(10))), b(0xFF));
+        Some((_mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf) as u16)
+    }
+}
+
+/// No filter on a machine that has neither.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) unsafe fn block(_: *const u8) -> Option<u16> {
+    None
+}
+
+/// The bitmap of a short text where the filter lets all of it through, which is most short texts that are
+/// not ASCII. False where the filter stops, and then `bounds` are not to be used; nor are the bits past
+/// the text. `bounds` come in zero.
+#[cfg(target_arch = "aarch64")]
+pub fn calm(text: &[u8], bounds: &mut [u64; crate::pieces::FEW / 64]) -> bool {
+    assert!(text.len() <= crate::pieces::FEW);
+    // A byte before the text and two after it are asked: the text stands among zeros.
+    let mut buf = [0u8; 1 + crate::pieces::FEW + 18];
+    buf[1..1 + text.len()].copy_from_slice(text);
+    for at in (0..text.len()).step_by(16) {
+        // SAFETY: the copy has a byte before and eighteen after every sixteen of the text.
+        let Some(starts) = (unsafe { block(buf.as_ptr().add(1 + at)) }) else { return false };
+        bounds[at / 64] |= u64::from(starts) << (at % 64);
     }
     true
 }

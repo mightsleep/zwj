@@ -143,6 +143,8 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
     // with the kernel, what its filter stops goes by the table or through the kernel by its length, and here
     // every such text goes each of the two as well.
     let short = [Segmenter::new().portable(), Segmenter::new(), Segmenter::new().table_below(0), Segmenter::new().table_below(usize::MAX)];
+    // And the way without the kernel with the kernel's filter asked on it, the short way and the long.
+    let filtered = [Segmenter::new().portable().filtered(), Segmenter::new().portable().filtered().short_below(0)];
     let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "\r\n", "สวัสดี", "\u{301}", "1\u{FE0F}\u{20E3}", "中文", "ё", "🇩", "\u{600}a", "ᄀ각"];
     let mut seed = 11u64;
     let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
@@ -176,6 +178,7 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
         if text.len() < 20_000 { check(&c, text); } else { assert!(c.iter().eq(text.graphemes(true))); }
         assert_eq!(slow.count(text), c.len());
         for s in &short { assert_eq!((s.clusters(text).bits(), s.count(text)), (c.bits(), c.len())); }
+        for s in &filtered { assert_eq!((s.clusters(text).bits(), s.count(text)), (c.bits(), c.len())); }
         if let Some(fast) = &fast { assert_eq!((c.bits(), c.len()), (fast.clusters(text).bits(), fast.count(text))); }
         let (from, to) = (text.len() / 3, text.len() / 2);
         let (at, part) = slow.clusters_in(text, text.floor_char_boundary(from)..text.floor_char_boundary(to));

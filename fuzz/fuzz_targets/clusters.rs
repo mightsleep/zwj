@@ -12,7 +12,7 @@ use zwj::Segmenter;
 use zwj::utf8::{Lengths, lengths, valid};
 
 /// The ways, by name. On a machine the kernel cannot run on those with it are those without.
-static WAYS: LazyLock<[(&str, Segmenter); 7]> = LazyLock::new(|| {
+static WAYS: LazyLock<[(&str, Segmenter); 8]> = LazyLock::new(|| {
     // The oracle is of the same Unicode, or what it says of a new code point is no witness.
     let (major, minor, patch) = zwj::UNICODE_VERSION;
     assert_eq!(unicode_segmentation::UNICODE_VERSION, (major.into(), minor.into(), patch.into()));
@@ -24,6 +24,7 @@ static WAYS: LazyLock<[(&str, Segmenter); 7]> = LazyLock::new(|| {
         ("from a copy", Segmenter::new().copy_below(usize::MAX).short_below(0)),
         ("where it lies", Segmenter::new().copy_below(0).short_below(0)),
         ("without the kernel", Segmenter::new().portable().short_below(0)),
+        ("without the kernel, its filter asked", Segmenter::new().portable().filtered().short_below(0)),
     ]
 });
 

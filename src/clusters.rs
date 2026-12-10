@@ -55,9 +55,8 @@ pub struct Segmenter {
     machine: Machine,
     /// Whether the kernel can run here.
     wide: bool,
-    /// Whether a short text is asked of the filter first, where there is no kernel and there is NEON.
-    #[cfg(target_arch = "aarch64")]
-    calm: bool,
+    /// Whether the way without the kernel asks the kernel's filter, sixteen bytes a step: with NEON it does.
+    filter: bool,
     /// What the way without the kernel tells calm code points by, made when it is first gone.
     soft: std::sync::OnceLock<Soft>,
     /// What a pass works in, kept from one text to the next. A lock that
@@ -184,8 +183,7 @@ impl Segmenter {
             table: TABLE,
             machine,
             wide: wide(),
-            #[cfg(target_arch = "aarch64")]
-            calm: true,
+            filter: cfg!(target_arch = "aarch64"),
             soft: std::sync::OnceLock::new(),
         }
     }
@@ -193,12 +191,15 @@ impl Segmenter {
     /// The same segmenter going without the kernel, whatever the machine has: for the tests and the benches.
     #[doc(hidden)]
     pub fn portable(self) -> Segmenter {
-        Segmenter {
-            wide: false,
-            #[cfg(target_arch = "aarch64")]
-            calm: false,
-            ..self
-        }
+        Segmenter { wide: false, filter: false, ..self }
+    }
+
+    /// The same segmenter with the filter asked on the way without the kernel, where the machine can: with
+    /// NEON it is asked anyway, and this is for a machine with the kernel, whose tests and fuzzer are to
+    /// see that way too.
+    #[doc(hidden)]
+    pub fn filtered(self) -> Segmenter {
+        Segmenter { filter: cfg!(target_arch = "aarch64") || wide(), ..self }
     }
 
     /// Whether the kernel passes the text here.
@@ -233,6 +234,9 @@ impl Segmenter {
         // consonant as the linker reaches. A class the sum is wrong after is not soft. A control is such: a mark
         // after it starts a cluster.
         let mut kind = kind;
+        // The filter on this way stands on it: a pictograph it lets through starts a cluster after
+        // anything soft.
+        assert_eq!(kind[self.class('\u{200D}')], 0, "a ZWJ is not soft");
         let brk = |s: usize, b: usize| m.next[s * n + b] >> 7 == 1;
         let to = |s: usize, b: usize| usize::from(m.next[s * n + b] & 0x7F);
         let cons = (0..n).find(|&c| kind[c] & CONS != 0);
@@ -332,6 +336,9 @@ impl Segmenter {
         }
         let (mut state, mut i) = (0, 0);
         let (mut rest, mut short) = (0usize, 0usize);
+        // The filter is not asked every step of a text it stops: after a stop not for some steps, twice as
+        // many after every stop that follows one soon, and none after sixteen bytes let through.
+        let (mut wait, mut waits) = (0usize, 0usize);
         while i < bytes.len() {
             let ch = text[i..].chars().next().unwrap();
             let class = self.class(ch);
@@ -345,6 +352,8 @@ impl Segmenter {
             if c.kind[class] == 0 { continue; }
             let (from, entry) = (i, state);
             let mut armed = u64::from(c.armed[state]);
+            // Whether the bytes before `i` were let through by the filter.
+            let mut passed = false;
             while i + 16 <= bytes.len() {
                 let b = &bytes[i..i + 16];
                 let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
@@ -378,6 +387,32 @@ impl Segmenter {
                     armed = 0;
                     i += 8;
                     continue;
+                }
+                // The kernel's filter, sixteen bytes a step: where none of them is of a code point the rules
+                // look at, a cluster starts at every code point. But for the first, which what is before may
+                // reach: a linker, which the sum has. A ZWJ would reach a pictograph, and it is not soft:
+                // the run ends at one, and none is before the sixteen.
+                if self.filter && armed == 0 && i + 18 <= bytes.len() {
+                    if wait > 0 {
+                        wait -= 1;
+                    } else {
+                        // SAFETY: a code point is before `i`, and eighteen bytes from it are of the text;
+                        // `filter` is set where the machine has what the filter is compiled for.
+                        if let Some(starts) = unsafe { crate::filter::block(bytes.as_ptr().add(i)) } {
+                            mark!(i, u64::from(starts), 16);
+                            i += 16;
+                            (passed, waits) = (true, 0);
+                            continue;
+                        }
+                        waits = (2 * waits + 1).min(255);
+                        wait = waits;
+                    }
+                }
+                // What the filter let through may end in a code point that is not soft, a control: a mark
+                // after it would stick here. The machine goes on from it.
+                if core::mem::take(&mut passed) {
+                    let last = text[text.floor_char_boundary(i - 1)..].chars().next().unwrap();
+                    if c.kind[self.class(last)] == 0 { break; }
                 }
                 let kind = |k: usize| {
                     // From the text and not from a copy of it: a word read across two writes of a copy waits for both.
@@ -479,7 +514,7 @@ impl Segmenter {
         }
         // Without the kernel its filter is still to be asked, sixteen bytes a step.
         #[cfg(target_arch = "aarch64")]
-        if self.calm && crate::filter::calm(bytes, &mut bits) {
+        if self.filter && crate::filter::calm(bytes, &mut bits) {
             if bytes.len() % 64 != 0 { bits[bytes.len() / 64] &= (1 << (bytes.len() % 64)) - 1; }
             return bits;
         }
