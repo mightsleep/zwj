@@ -90,7 +90,8 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
     // around the end of a text, alone and with what ends a run after them.
     for unit in ["a", "я", "한", "中", "aя", "a한中", "ب"] {
         for n in 0..40 {
-            for end in ["", "\n", "\u{301}", "🇨🇿", "\r\n", "क\u{94D}ष"] { texts.push(format!("{}{end}{}", unit.repeat(n), unit.repeat(n % 5))); }
+            // After a control a mark starts a cluster; a linker with no consonant before it joins nothing.
+            for end in ["", "\n", "\u{301}", "🇨🇿", "\r\n", "क\u{94D}ष", "\r\u{301}", "\t\u{93E}", "\u{85}\u{301}", "\u{2028}\u{94D}", "\u{94D}क", "👩\u{200D}👧🏽"] { texts.push(format!("{}{end}{}", unit.repeat(n), unit.repeat(n % 5))); }
         }
     }
     for f in std::fs::read_dir("corpus").unwrap() { texts.push(std::fs::read_to_string(f.unwrap().path()).unwrap()); }
