@@ -15,9 +15,9 @@ fn the_tables_in_the_source_are_the_tables_of_the_ucd() {
 /// None, and a line on stderr, where the passes cannot run. Every text
 /// that has a middle is passed where it lies: the copy is the old way.
 fn segmenter() -> Option<Segmenter> {
-    let s = Segmenter::new(Tables::from_bytes(&table_bytes(&props()))).map(|s| s.copy_below(0));
-    if s.is_none() { eprintln!("skipped: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); }
-    s
+    let s = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).copy_below(0);
+    if !s.kernel() { eprintln!("skipped: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); }
+    s.kernel().then_some(s)
 }
 
 fn check(c: &Clusters, text: &str) {
@@ -81,7 +81,7 @@ fn a_cluster_longer_than_the_bitmap_is_searched_is_found() {
 /// The way of a machine without the kernel: the same texts, and where the kernel runs, its bitmap bit for bit.
 #[test]
 fn the_rules_as_a_table_answer_as_the_kernel() {
-    let slow = Segmenter::portable(Tables::from_bytes(&table_bytes(&props())));
+    let slow = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).portable();
     let fast = segmenter();
     let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "\r\n", "สวัสดี", "\u{301}", "1\u{FE0F}\u{20E3}", "中文", "ё", "🇩", "\u{600}a", "ᄀ각"];
     let mut seed = 11u64;

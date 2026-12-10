@@ -90,22 +90,37 @@ impl Machine {
 }
 
 impl Segmenter {
-    /// From the table of classes; `None` on a machine the kernel cannot
-    /// run on: it needs AVX-512 with VBMI and BITALG, and BMI2.
-    pub fn new(t: Tables) -> Option<Segmenter> {
-        let have = is_x86_feature_detected!("avx512f")
+    /// A segmenter for the machine it is made on. With AVX-512 (VBMI and BITALG) and BMI2 the kernel passes
+    /// the text; without them the rules go as a table, eight bytes a step where the text lets them. The
+    /// answers are the same. Its tables take some twenty milliseconds to make: make one and keep it, or ask
+    /// [`clusters`](fn@crate::clusters), which keeps one for all.
+    pub fn new() -> Segmenter {
+        Segmenter::with(crate::classify::load())
+    }
+
+    /// From a table of classes that is not the library's own: for the tests, which make theirs from the files
+    /// of the UCD.
+    #[doc(hidden)]
+    pub fn with(t: Tables) -> Segmenter {
+        let wide = is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vbmi")
             && is_x86_feature_detected!("avx512bitalg")
             && is_x86_feature_detected!("bmi2");
-        have.then(|| Segmenter { wide: true, ..Segmenter::portable(t) })
+        let (k, resets, machine) = (crate::kernel::Tables::from_classes(&t), resets(&t.names), Machine::new(&t.names));
+        Segmenter { t, k, resets, copy_below: 1 << 14, machine, wide, soft: std::sync::OnceLock::new(), kept: Mutex::new(Bufs::default()) }
     }
 
-    /// From the table of classes, for any machine: a code point a step,
-    /// by the rules as a table. The answers of [`new`](Self::new), slower.
-    pub fn portable(t: Tables) -> Segmenter {
-        let (k, resets, machine) = (crate::kernel::Tables::from_classes(&t), resets(&t.names), Machine::new(&t.names));
-        Segmenter { t, k, resets, copy_below: 1 << 14, machine, wide: false, soft: std::sync::OnceLock::new(), kept: Mutex::new(Bufs::default()) }
+    /// The same segmenter going without the kernel, whatever the machine has: for the tests and the benches.
+    #[doc(hidden)]
+    pub fn portable(self) -> Segmenter {
+        Segmenter { wide: false, ..self }
+    }
+
+    /// Whether the kernel passes the text here.
+    #[doc(hidden)]
+    pub fn kernel(&self) -> bool {
+        self.wide
     }
 
     /// What the way without the kernel knows of a code point from its bytes: whether it is soft, and what
@@ -318,11 +333,6 @@ impl Segmenter {
         r
     }
 
-    /// With the tables the library is built with.
-    pub fn load() -> Option<Segmenter> {
-        Segmenter::new(crate::classify::load())
-    }
-
     /// The clusters of a text. The pass reads the text where it lies, but
     /// for its two ends, which it reads from a copy with room around them.
     pub fn clusters<'a>(&self, text: &'a str) -> Clusters<'a> {
@@ -335,7 +345,8 @@ impl Segmenter {
 
     /// The pass over a text in `buf`, as `direct_on` wants it.
     fn pass(&self, text: &str, buf: &[u8], b: &mut Bufs) {
-        // SAFETY: `new` saw the features the passes are compiled for.
+        assert!(self.wide);
+        // SAFETY: `with` saw the features the passes are compiled for, which is what `wide` says.
         unsafe { direct_on(&self.k, text, buf, b) };
     }
 
@@ -570,6 +581,24 @@ struct Soft {
     armed: Vec<bool>,
 }
 
+impl Default for Segmenter {
+    fn default() -> Segmenter {
+        Segmenter::new()
+    }
+}
+
+impl core::fmt::Debug for Segmenter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Segmenter").field("kernel", &self.wide).finish_non_exhaustive()
+    }
+}
+
+/// The clusters of a text, by a segmenter made at the first call and kept for all that follow, from any thread.
+pub fn clusters(text: &str) -> Clusters<'_> {
+    static SHARED: std::sync::OnceLock<Segmenter> = std::sync::OnceLock::new();
+    SHARED.get_or_init(Segmenter::new).clusters(text)
+}
+
 /// A text and where its clusters start.
 pub type Clusters<'a> = Pieces<'a>;
 
@@ -581,7 +610,7 @@ mod tests {
     /// again, a second each.
     #[test]
     fn the_magic_numbers_fit_the_tables() {
-        let s = Segmenter::portable(crate::classify::load());
+        let s = Segmenter::new().portable();
         assert!(s.soft().magic[..] == MAGIC[..], "the tables have moved under the numbers: put in MAGIC what `ZWJ_MAGIC=1` prints");
     }
 }
