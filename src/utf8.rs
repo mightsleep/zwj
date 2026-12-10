@@ -9,11 +9,13 @@
 //! continuations, and its units of UTF-16 are the code points and the leads of four bytes. [`lengths`] counts
 //! both in the same pass.
 
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
 /// By a lead's low six bits: what added to the continuation after it leaves the top bit clear where the pair
 /// is right. 0x80 takes any continuation; 0x60 and 0x70 want it from A0 and from 90, after E0 and F0; 0xE0
 /// and 0xF0 want it up to 9F and up to 8F, after ED and F4; zero takes none, after C0, C1 and F5 on.
+#[cfg(target_arch = "x86_64")]
 static PAIR: [u8; 64] = {
     let mut t = [0x80u8; 64];
     t[0] = 0; t[1] = 0; t[0x20] = 0x60; t[0x2D] = 0xE0; t[0x30] = 0x70; t[0x34] = 0xF0;
@@ -25,6 +27,7 @@ static PAIR: [u8; 64] = {
 /// The wrong bytes of the chunk at `p` as bits, some of them a byte late. Reads 65 bytes. `owed` is the
 /// continuations that the chunk before left to this one, and then what this one leaves. With `COUNT`, `n`
 /// grows by the chunk's continuations and by its leads of four bytes.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn chunk<const COUNT: bool>(p: *const u8, pair: __m512i, owed: &mut u64, n: &mut [u64; 2]) -> u64 {
     unsafe {
@@ -44,6 +47,7 @@ unsafe fn chunk<const COUNT: bool>(p: *const u8, pair: __m512i, owed: &mut u64, 
 }
 
 /// Whether the bytes are UTF-8, and with `COUNT` their continuations and their leads of four bytes.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,popcnt")]
 unsafe fn pass<const COUNT: bool>(bytes: &[u8]) -> (bool, [u64; 2]) {
     unsafe {
@@ -59,12 +63,15 @@ unsafe fn pass<const COUNT: bool>(bytes: &[u8]) -> (bool, [u64; 2]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn wide() -> bool { is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("popcnt") }
 
 /// Whether `bytes` are UTF-8, as [`core::str::from_utf8`] answers. With AVX-512 VBMI in one pass of 64 bytes
 /// a step; without it, by the standard library.
 pub fn valid(bytes: &[u8]) -> bool {
-    if wide() { unsafe { pass::<false>(bytes).0 } } else { core::str::from_utf8(bytes).is_ok() }
+    #[cfg(target_arch = "x86_64")]
+    if wide() { return unsafe { pass::<false>(bytes).0 }; }
+    core::str::from_utf8(bytes).is_ok()
 }
 
 /// The bytes as a text, if they are one.
@@ -84,11 +91,12 @@ pub struct Lengths {
 
 /// The lengths of `bytes` as a text, if they are one: the question of [`valid`] and two counts, in one pass.
 pub fn lengths(bytes: &[u8]) -> Option<Lengths> {
-    if !wide() {
-        let s = core::str::from_utf8(bytes).ok()?;
-        return Some(Lengths { chars: s.chars().count(), utf16: s.encode_utf16().count() });
+    #[cfg(target_arch = "x86_64")]
+    if wide() {
+        let (ok, n) = unsafe { pass::<true>(bytes) };
+        let chars = bytes.len() - n[0] as usize;
+        return ok.then_some(Lengths { chars, utf16: chars + n[1] as usize });
     }
-    let (ok, n) = unsafe { pass::<true>(bytes) };
-    let chars = bytes.len() - n[0] as usize;
-    ok.then_some(Lengths { chars, utf16: chars + n[1] as usize })
+    let s = core::str::from_utf8(bytes).ok()?;
+    Some(Lengths { chars: s.chars().count(), utf16: s.encode_utf16().count() })
 }

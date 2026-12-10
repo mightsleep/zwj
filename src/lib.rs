@@ -1,5 +1,5 @@
 //! Grapheme cluster boundaries (UAX #29) as bitstreams. A prototype:
-//! [`kernel`] finds the boundaries in one pass over the bytes, and
+//! the kernel finds the boundaries in one pass over the bytes, and
 //! [`clusters`](mod@clusters), [`lines`](mod@lines) and [`pieces`] are the first of an
 //! API over what it leaves: a text cut into [`Pieces`] by a bitmap,
 //! whatever cut it.
@@ -19,8 +19,10 @@
 pub mod classify;
 pub mod clusters;
 pub mod lines;
+#[cfg(target_arch = "x86_64")]
 pub mod kernel;
 pub mod pieces;
+#[cfg(target_arch = "x86_64")]
 pub mod pipeline;
 pub mod rules;
 pub mod ucd;

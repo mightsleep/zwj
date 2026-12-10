@@ -10,20 +10,24 @@
 //! lets a whole text be passed where it lies and not from a copy.
 
 use crate::classify::Tables;
+#[cfg(target_arch = "x86_64")]
 use crate::pipeline::{AFTER, BEFORE, Bufs, direct_on};
 use crate::pieces::Pieces;
 use crate::ucd::{GCBS, INCBS, START, Sym, brk, intern, step};
 use core::ops::Range;
+#[cfg(target_arch = "x86_64")]
 use std::sync::Mutex;
 use hakmem::Words;
 
 /// The tables of the kernel, built once.
 pub struct Segmenter {
     t: Tables,
+    #[cfg(target_arch = "x86_64")]
     k: crate::kernel::Tables,
     /// Per class id: the state after a code point of the class is one,
     /// whatever the state before it.
     resets: Vec<bool>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     copy_below: usize,
     /// The rules as a table, for a machine the kernel cannot run on.
     machine: Machine,
@@ -33,11 +37,13 @@ pub struct Segmenter {
     soft: std::sync::OnceLock<Soft>,
     /// What a pass works in, kept from one text to the next. A lock that
     /// is never waited for: a call that finds it taken works in its own.
+    #[cfg(target_arch = "x86_64")]
     kept: Mutex<Bufs>,
 }
 
 /// The most bytes of work arrays kept between calls; a text that needed
 /// more has them freed after it.
+#[cfg(target_arch = "x86_64")]
 const KEEP: usize = 1 << 22;
 
 /// The classes as the rules know them, and every state the machine of the rules can be in, the start first.
@@ -89,6 +95,21 @@ impl Machine {
     }
 }
 
+/// Whether the kernel can run here: it is written for AVX-512 with VBMI and BITALG, and BMI2.
+#[cfg(target_arch = "x86_64")]
+fn wide() -> bool {
+    is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512vbmi")
+        && is_x86_feature_detected!("avx512bitalg")
+        && is_x86_feature_detected!("bmi2")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn wide() -> bool {
+    false
+}
+
 impl Segmenter {
     /// A segmenter for the machine it is made on. With AVX-512 (VBMI and BITALG) and BMI2 the kernel passes
     /// the text; without them the rules go as a table, eight bytes a step where the text lets them. The
@@ -102,13 +123,19 @@ impl Segmenter {
     /// of the UCD.
     #[doc(hidden)]
     pub fn with(t: Tables) -> Segmenter {
-        let wide = is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512vbmi")
-            && is_x86_feature_detected!("avx512bitalg")
-            && is_x86_feature_detected!("bmi2");
-        let (k, resets, machine) = (crate::kernel::Tables::from_classes(&t), resets(&t.names), Machine::new(&t.names));
-        Segmenter { t, k, resets, copy_below: 1 << 14, machine, wide, soft: std::sync::OnceLock::new(), kept: Mutex::new(Bufs::default()) }
+        let (resets, machine) = (resets(&t.names), Machine::new(&t.names));
+        Segmenter {
+            #[cfg(target_arch = "x86_64")]
+            k: crate::kernel::Tables::from_classes(&t),
+            #[cfg(target_arch = "x86_64")]
+            kept: Mutex::new(Bufs::default()),
+            t,
+            resets,
+            copy_below: 1 << 14,
+            machine,
+            wide: wide(),
+            soft: std::sync::OnceLock::new(),
+        }
     }
 
     /// The same segmenter going without the kernel, whatever the machine has: for the tests and the benches.
@@ -324,6 +351,7 @@ impl Segmenter {
     }
 
     /// With the arrays the passes work in, kept or new.
+    #[cfg(target_arch = "x86_64")]
     fn work<R>(&self, f: impl FnOnce(&mut Bufs) -> R) -> R {
         let Ok(mut kept) = self.kept.try_lock() else { return f(&mut Bufs::default()) };
         let r = f(&mut kept);
@@ -344,6 +372,7 @@ impl Segmenter {
     }
 
     /// The pass over a text in `buf`, as `direct_on` wants it.
+    #[cfg(target_arch = "x86_64")]
     fn pass(&self, text: &str, buf: &[u8], b: &mut Bufs) {
         assert!(self.wide);
         // SAFETY: `with` saw the features the passes are compiled for, which is what `wide` says.
@@ -351,6 +380,7 @@ impl Segmenter {
     }
 
     /// A bit at every byte of `text` where a cluster starts, from a copy of it.
+    #[cfg(target_arch = "x86_64")]
     fn copied(&self, text: &str, b: &mut Bufs) -> Vec<u64> {
         b.copy(text);
         let buf = core::mem::take(&mut b.buf);
@@ -368,12 +398,14 @@ impl Segmenter {
     /// few hundred bytes, from copies. Each pass is right after its first
     /// code point, and the three overlap by one.
     fn bits(&self, text: &str) -> Vec<u64> {
-        if !self.wide {
-            return self.walked(text);
+        #[cfg(target_arch = "x86_64")]
+        if self.wide {
+            return self.work(|b| self.bits_in(text, b));
         }
-        self.work(|b| self.bits_in(text, b))
+        self.walked(text)
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn bits_in(&self, text: &str, b: &mut Bufs) -> Vec<u64> {
         let (bytes, len) = (text.as_bytes(), text.len());
         if len < self.copy_below {

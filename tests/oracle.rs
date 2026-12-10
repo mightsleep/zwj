@@ -6,6 +6,9 @@
 //! Needs `ucd/` (run `./fetch-ucd.sh`). The corpus test passes on an empty
 //! `corpus/`, and the tests of the passes pass on a machine without
 //! AVX-512: both say so on stderr.
+//!
+//! The passes are of x86-64, and so is this file.
+#![cfg(target_arch = "x86_64")]
 
 use std::fs;
 use unicode_segmentation::UnicodeSegmentation;
