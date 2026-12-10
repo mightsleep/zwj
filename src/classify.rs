@@ -4,7 +4,7 @@
 #[derive(Debug)]
 pub struct Tables { pub block_row: Vec<u8>, pub rows: Vec<[u8; 64]>, pub bitmap: [u8; 128], pub names: Vec<String> }
 
-/// The tables as `zwj tables` wrote them from the files of the UCD, a part of the source: no file is read
+/// The tables as the example `tables` wrote them from the files of the UCD, a part of the source: no file is read
 /// where the library runs.
 pub const BYTES: &[u8] = include_bytes!("tables.bin");
 

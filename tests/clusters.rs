@@ -6,10 +6,10 @@ use zwj::classify::Tables;
 use zwj::ucd::{props, table_bytes};
 use zwj::{Clusters, Segmenter};
 
-/// The tables the library is built with are those of the UCD files here: `zwj tables` writes them.
+/// The tables the library is built with are those of the UCD files here: the example `tables` writes them.
 #[test]
 fn the_tables_in_the_source_are_the_tables_of_the_ucd() {
-    assert!(zwj::classify::BYTES == table_bytes(&props()), "the files of the UCD have moved under the tables: run `zwj tables`");
+    assert!(zwj::classify::BYTES == table_bytes(&props()), "the files of the UCD have moved under the tables: run the example `tables`");
     let (major, minor, patch) = zwj::UNICODE_VERSION;
     let file = std::fs::read_to_string("ucd/GraphemeBreakProperty.txt").unwrap();
     assert_eq!(file.lines().next(), Some(format!("# GraphemeBreakProperty-{major}.{minor}.{patch}.txt").as_str()));

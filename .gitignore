@@ -1,3 +1,6 @@
 ucd/
 corpus/
 target/
+# Notes and what the tools left: not of the library.
+FRICTION.md
+gcb.machine
