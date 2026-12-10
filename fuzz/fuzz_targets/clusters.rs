@@ -12,6 +12,9 @@ use zwj::utf8::{Lengths, lengths, valid};
 
 /// The ways, by name. On a machine the kernel cannot run on the first two are the third.
 static WAYS: LazyLock<[(&str, Segmenter); 3]> = LazyLock::new(|| {
+    // The oracle is of the same Unicode, or what it says of a new code point is no witness.
+    let (major, minor, patch) = zwj::UNICODE_VERSION;
+    assert_eq!(unicode_segmentation::UNICODE_VERSION, (major.into(), minor.into(), patch.into()));
     [
         ("from a copy", Segmenter::new().copy_below(usize::MAX)),
         ("where it lies", Segmenter::new().copy_below(0)),

@@ -1,8 +1,13 @@
-//! Grapheme cluster boundaries (UAX #29) as bitstreams. A prototype:
-//! the kernel finds the boundaries in one pass over the bytes, and
-//! [`clusters`](mod@clusters), [`lines`](mod@lines) and [`pieces`] are the first of an
-//! API over what it leaves: a text cut into [`Pieces`] by a bitmap,
-//! whatever cut it.
+//! Grapheme cluster boundaries (UAX #29) as bitstreams. A prototype.
+//!
+//! A text is cut into [`Pieces`] by a bitmap, a bit at the byte where each piece starts, and what is asked
+//! of a text in clusters or in lines is asked of the bitmap: how many there are, where the fifth starts,
+//! which one a byte is in, where a cursor goes next. [`clusters`] cuts a text into its clusters and [`lines`]
+//! into its lines; [`utf8`] says whether bytes are a text, for one that comes as bytes.
+//!
+//! With AVX-512 (VBMI and BITALG) and BMI2 the clusters are found by a kernel that passes the bytes 64 a
+//! step; on any other machine by the rules as a table, eight bytes a step where the text lets them. The
+//! answers are the same.
 //!
 //! ```
 //! let clusters = zwj::clusters("e\u{301}🇨🇿!");
@@ -15,19 +20,31 @@
 //! assert_eq!((lines.len(), lines.get(1)), (3, Some("two\n")));
 //! assert_eq!(lines.index(6), 1);
 //! ```
+#![warn(missing_docs, missing_debug_implementations)]
 
+// What the tests, the examples and the binary reach for and a user of the library does not: no part of its
+// API, and changed without notice.
+#[doc(hidden)]
 pub mod classify;
-pub mod clusters;
-pub mod lines;
 #[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
 pub mod kernel;
-pub mod pieces;
 #[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
 pub mod pipeline;
+#[doc(hidden)]
 pub mod rules;
+#[doc(hidden)]
 pub mod ucd;
+
+mod clusters;
+mod lines;
+mod pieces;
 pub mod utf8;
 
 pub use clusters::{Clusters, Segmenter, clusters};
 pub use lines::{Lines, lines};
 pub use pieces::{Iter, Pieces};
+
+/// The version of Unicode the tables are of.
+pub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);

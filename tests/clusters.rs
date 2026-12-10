@@ -10,6 +10,11 @@ use zwj::{Clusters, Segmenter};
 #[test]
 fn the_tables_in_the_source_are_the_tables_of_the_ucd() {
     assert!(zwj::classify::BYTES == table_bytes(&props()), "the files of the UCD have moved under the tables: run `zwj tables`");
+    let (major, minor, patch) = zwj::UNICODE_VERSION;
+    let file = std::fs::read_to_string("ucd/GraphemeBreakProperty.txt").unwrap();
+    assert_eq!(file.lines().next(), Some(format!("# GraphemeBreakProperty-{major}.{minor}.{patch}.txt").as_str()));
+    // The oracle is of the same Unicode, or what it says of a new code point is no witness.
+    assert_eq!(unicode_segmentation::UNICODE_VERSION, (major.into(), minor.into(), patch.into()));
 }
 
 /// None, and a line on stderr, where the passes cannot run. Every text

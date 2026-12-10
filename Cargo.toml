@@ -11,7 +11,7 @@ hakmem = { version = "0.4", path = "../hakmem", default-features = false }
 
 # The oracle of the tests, and the incumbents `examples/pipeline.rs` is timed against.
 [dev-dependencies]
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 xutf = "2.4.1"
 fast-grapheme-segmenter = "0.1.1"
 finl_unicode = "1.5.0"

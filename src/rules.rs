@@ -5,12 +5,14 @@ use hakmem::Bits;
 
 /// Class masks of one word of 64 code points, bit i = code point i.
 #[derive(Default, Clone, Copy)]
+#[derive(Debug)]
 pub struct Masks { pub cr: u64, pub lf: u64, pub ctl: u64, pub ext: u64, pub zwj: u64, pub ri: u64, pub pre: u64, pub sm: u64, pub l: u64, pub v: u64, pub t: u64, pub lv: u64, pub lvt: u64, pub pict: u64, pub lnk: u64, pub cons: u64, pub iext: u64 }
 
 /// What one word hands the next: the last bit of each stream that is
 /// read one position later, the carries of the two additions, and
 /// whether a run of regional indicators is half way through a pair.
 #[derive(Default, Clone, Copy)]
+#[derive(Debug)]
 pub struct Carry {
     pub ri: bool, pub pict: bool, pub lnk: bool, pub cr: bool, pub ctl: bool, pub l: bool, pub lvv: bool, pub lvtt: bool, pub pre: bool, pub emo: bool,
     pub c_emo: bool, pub c_lnk: bool,

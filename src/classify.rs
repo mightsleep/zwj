@@ -1,6 +1,7 @@
 //! The class of every code point, as `tables.bin` holds it: the classes by name, and a row of
 //! class ids a block of 64 code points.
 
+#[derive(Debug)]
 pub struct Tables { pub block_row: Vec<u8>, pub rows: Vec<[u8; 64]>, pub bitmap: [u8; 128], pub names: Vec<String> }
 
 /// The tables as `zwj tables` wrote them from the files of the UCD, a part of the source: no file is read

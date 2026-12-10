@@ -9,7 +9,7 @@ pub const AFTER: usize = 128;
 
 /// What the pass works in: the text with room around it, where it is read
 /// from a copy, and the bitmap.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Bufs { pub buf: Vec<u8>, pub bounds: Vec<u64> }
 
 impl Bufs {

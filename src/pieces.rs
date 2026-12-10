@@ -13,12 +13,12 @@
 use core::ops::Range;
 use hakmem::rank9::Rank9;
 
-/// A text cut into pieces, and a bit at the byte where each starts: the
-/// first at byte 0. Offsets are bytes of the text, indices count pieces
-/// from 0.
 /// How many words of the bitmap a question about a neighbour looks at before it asks the directory.
 const NEAR: usize = 4;
 
+/// A text cut into pieces, and a bit at the byte where each starts: the
+/// first at byte 0. Offsets are bytes of the text, indices count pieces
+/// from 0.
 pub struct Pieces<'a> {
     text: &'a str,
     bits: Vec<u64>,
@@ -40,6 +40,7 @@ impl<'a> Pieces<'a> {
         Rank9::from_parts(&self.bits, &self.counts, &self.select)
     }
 
+    /// The text the pieces are of.
     pub fn text(&self) -> &'a str {
         self.text
     }
@@ -54,6 +55,7 @@ impl<'a> Pieces<'a> {
         self.dir().count_ones()
     }
 
+    /// Whether the text is empty: one that is not has a piece.
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }

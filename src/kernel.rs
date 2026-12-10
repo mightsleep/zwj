@@ -51,6 +51,7 @@ const LV_SUM: [u8; 128] = { let mut t = [0u8; 128]; let mut u = 0; while u < 128
 const LV_LAST: [u8; 64] = { let mut t = [0u8; 64]; let mut x = 0; while x < 64 { if x % 4 == 0 { t[x] = 1 << (x / 4 % 7); } x += 1; } t };
 
 /// The tables of the kernel, from the properties of every code point.
+#[derive(Debug)]
 pub struct Tables {
     /// The hash: a lead's offset, by its low six bits, and whose lead a slot is, 0xFF nobody's.
     g: [u8; 64], v: [u8; 128],

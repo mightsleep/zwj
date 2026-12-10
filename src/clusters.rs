@@ -71,7 +71,7 @@ fn reach(names: &[String]) -> (Vec<Sym>, Vec<crate::ucd::St>) {
 
 /// The classes that forget: worked out from the machine, over every state
 /// it can be in, not written down.
-pub fn resets(names: &[String]) -> Vec<bool> {
+fn resets(names: &[String]) -> Vec<bool> {
     let (syms, states) = reach(names);
     syms.iter().map(|&x| states.iter().all(|&s| step(s, x) == step(START, x))).collect()
 }
@@ -346,6 +346,7 @@ impl Segmenter {
     /// Texts of fewer bytes than this are passed from a copy: where a text
     /// lies its ends are passed apart from its middle, and under some
     /// 16 KiB, the default, the copy costs less.
+    #[doc(hidden)]
     pub fn copy_below(self, bytes: usize) -> Segmenter {
         Segmenter { copy_below: bytes, ..self }
     }
