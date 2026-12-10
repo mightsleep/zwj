@@ -193,6 +193,9 @@ assert_eq!(clusters.get(1), Some("🇨🇿"));
 assert_eq!(clusters.prefix(2), "e\u{301}🇨🇿");
 assert_eq!(clusters.next(0), Some(3));
 assert!(clusters.iter().rev().eq(["!", "🇨🇿", "e\u{301}"]));
+assert_eq!(clusters.prefix_bytes(10), "e\u{301}");     // what fits in ten bytes
+assert_eq!(clusters.step(0, 2), 11);                  // a cursor two clusters on
+assert_eq!(clusters.indices().nth(1), Some((3, "🇨🇿")));
 
 let lines = zwj::lines("one\r\ntwo\nthree");
 assert_eq!((lines.len(), lines.get(1)), (3, Some("two\n")));
@@ -212,7 +215,9 @@ assert!(zwj::utf8::valid("🇨🇿".as_bytes()));
 
 `Pieces` is a text cut by a bitmap, with rank and select over it:
 counting, the nth piece, the piece at a byte, the boundary before or
-after one, a prefix of so many pieces, iteration from either end. None
+after one or many, a prefix or a suffix of so many pieces, the most
+pieces that fit in so many bytes, iteration from either end with the
+byte each piece starts at. None
 of these reads the text again, and the directory is made by the first
 of them that needs it: counting and iterating do not. `zwj::clusters` keeps one segmenter for
 all its calls; `Segmenter::new` makes one to keep yourself, and its

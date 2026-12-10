@@ -416,6 +416,18 @@ impl Segmenter {
         Pieces::from_bits(text, self.bits(text))
     }
 
+    /// How many clusters a text has, where no more is asked of it: a text that is ASCII is told by a look
+    /// at its bytes, and for no text is a directory made.
+    pub fn count(&self, text: &str) -> usize {
+        let bytes = text.as_bytes();
+        let seen = if bytes.len() >= 64 { ascii_run(bytes) } else { 0 };
+        // Where the blocks stopped at a byte, the rest starts with it.
+        if bytes[seen..].iter().all(|&b| b < 0x80 && b != b'\r') {
+            return bytes.len();
+        }
+        self.bits(text).count_ones()
+    }
+
     fn class(&self, c: char) -> usize {
         self.t.rows[self.t.block_row[c as usize >> 6] as usize][c as usize & 63] as usize
     }
@@ -447,6 +459,10 @@ impl Segmenter {
     /// few hundred bytes, from copies. Each pass is right after its first
     /// code point, and the three overlap by one.
     fn bits(&self, text: &str) -> Vec<u64> {
+        // A short text that is ASCII is told by a look: most texts a program is handed are both.
+        if (1..=64).contains(&text.len()) && text.bytes().all(|b| b < 0x80 && b != b'\r') {
+            return vec![!0 >> (64 - text.len())];
+        }
         #[cfg(target_arch = "x86_64")]
         if self.wide {
             return self.work(|b| self.bits_in(text, b));

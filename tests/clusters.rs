@@ -50,6 +50,35 @@ fn check(c: &Clusters, text: &str) {
         assert_eq!(c.prefix(k), &text[..at]);
     }
     assert_eq!((c.offset(want.len()), c.offset(want.len() + 1), c.get(want.len())), (Some(text.len()), None, None));
+    // What is said again in other words: the end, the two halves, the pieces by their bytes and by the handful.
+    assert!(c.indices().eq(want.iter().copied()) && c.indices().rev().eq(want.iter().rev().copied()) && c.indices().len() == want.len());
+    for n in (0..want.len() + 2).take(40).chain([want.len() / 2, usize::MAX]) {
+        let at = starts[n.min(want.len())];
+        assert_eq!((c.suffix(want.len().saturating_sub(n)), c.split_at(n)), (&text[at..], (&text[..at], &text[at..])), "the pieces from {n}");
+        // The n-th from where an iterator is, a few on and many: from the start, and after one from each end.
+        assert_eq!((c.iter().nth(n), c.indices().nth(n)), (want.get(n).map(|w| w.1), want.get(n).copied()), "the {n}th");
+        let mut it = c.iter();
+        (it.next(), it.next_back());
+        assert_eq!((it.nth(n), it.next(), it.len()), (want.get(n.saturating_add(1)).filter(|_| n + 2 < want.len()).map(|w| w.1), want.get(n.saturating_add(2)).filter(|_| n + 3 < want.len()).map(|w| w.1), want.len().saturating_sub(n.saturating_add(4))), "the {n}th after one");
+        // And the n-th again from there.
+        let mut it = c.indices();
+        assert_eq!((it.nth(n), it.nth(n)), (want.get(n).copied(), want.get(n.saturating_mul(2).saturating_add(1)).copied()), "the {n}th twice");
+        if n < want.len() { assert_eq!(&c[n], want[n].1); }
+    }
+    for n in [1, 2, 3, 7, 64] {
+        assert!(c.chunks(n).eq(want.chunks(n).map(|w| &text[w[0].0..w[w.len() - 1].0 + w[w.len() - 1].1.len()])), "by {n}");
+    }
+    for bytes in (0..text.len() + 2).step_by(text.len() / 60 + 1) {
+        assert_eq!(c.prefix_bytes(bytes), &text[..*starts.iter().rfind(|&&s| s <= bytes).unwrap()], "{bytes} bytes");
+    }
+    // A cursor moved by so many pieces is one moved by one that many times.
+    for at in (0..=text.len()).step_by(text.len() / 30 + 1) {
+        for n in [0isize, 1, 2, 3, 9, 100, isize::MAX, -1, -2, -3, -9, -100, isize::MIN] {
+            let by_one = (0..n.unsigned_abs().min(200)).fold(at, |at, _| if n > 0 { c.next(at).unwrap_or(at) } else { c.prev(at).unwrap_or(at) });
+            let by_one = if n.unsigned_abs() > 200 { if n > 0 { text.len() } else { 0 } } else { by_one };
+            if n.unsigned_abs() <= 200 || want.len() <= 100 { assert_eq!(c.step(at, n), by_one, "{n} from {at}"); }
+        }
+    }
     // How many start in a range of bytes: every range of a short text, and of a long one those from a few places.
     let step = text.len() / 40 + 1;
     for from in (0..=text.len()).step_by(step) {
@@ -139,7 +168,8 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
     for text in &texts {
         let c = slow.clusters(text);
         if text.len() < 20_000 { check(&c, text); } else { assert!(c.iter().eq(text.graphemes(true))); }
-        if let Some(fast) = &fast { assert_eq!(c.bits(), fast.clusters(text).bits()); }
+        assert_eq!(slow.count(text), c.len());
+        if let Some(fast) = &fast { assert_eq!((c.bits(), c.len()), (fast.clusters(text).bits(), fast.count(text))); }
         let (from, to) = (text.len() / 3, text.len() / 2);
         let (at, part) = slow.clusters_in(text, text.floor_char_boundary(from)..text.floor_char_boundary(to));
         assert!(part.offsets().map(|o| at + o).all(|o| c.is_boundary(o)));

@@ -42,7 +42,8 @@ fuzz_target!(|bytes: &[u8]| {
         let clusters = way.clusters(&text);
         assert!(clusters.iter().eq(want.iter().copied()), "{name}: {:?} for {:?}", clusters, want);
         assert!(clusters.iter().rev().eq(want.iter().rev().copied()), "{name}, from the end");
-        assert_eq!(clusters.len(), want.len(), "{name}");
+        assert_eq!((clusters.len(), way.count(&text)), (want.len(), want.len()), "{name}");
+        assert!(clusters.indices().eq(text.grapheme_indices(true)), "{name}");
         // The clusters that start in a range of bytes the text itself gives: its first two bytes.
         let (from, to) = (usize::from(bytes.first().copied().unwrap_or(0)).min(text.len()), usize::from(bytes.get(1).copied().unwrap_or(0)).min(text.len()));
         let (from, to) = (from.min(to), from.max(to));

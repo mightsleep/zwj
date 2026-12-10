@@ -176,6 +176,52 @@ impl<'a> Pieces<'a> {
         self.slice(0..n)
     }
 
+    /// The last `n` pieces, or the text where it has no more.
+    pub fn suffix(&self, n: usize) -> &'a str {
+        self.slice(self.len.saturating_sub(n)..self.len)
+    }
+
+    /// The first `n` pieces and the rest.
+    pub fn split_at(&self, n: usize) -> (&'a str, &'a str) {
+        self.text.split_at(self.offset(n).unwrap_or(self.text.len()))
+    }
+
+    /// The most whole pieces from the start that are `bytes` bytes or fewer: a text cut to fit a field of
+    /// that size with no piece cut in two.
+    pub fn prefix_bytes(&self, bytes: usize) -> &'a str {
+        &self.text[..self.floor(bytes.min(self.text.len()))]
+    }
+
+    /// The boundary `n` pieces on from byte `at`, or back where `n` is less than zero: [`next`](Self::next)
+    /// or [`prev`](Self::prev) that many times, and the end or the start of the text where there are no
+    /// more. One select, however far.
+    pub fn step(&self, at: usize, n: isize) -> usize {
+        assert!(at <= self.text.len());
+        match n {
+            0 => at,
+            1.. if at == self.text.len() => at,
+            1.. => self.offset(self.index(at).saturating_add(n.unsigned_abs())).unwrap_or(self.text.len()),
+            _ if at == 0 => 0,
+            // The first step back is to the start of the piece the byte before is in.
+            _ => self.offset(self.index(at - 1).saturating_sub(n.unsigned_abs() - 1)).unwrap(),
+        }
+    }
+
+    /// The text `n` pieces at a time, the last with what is left.
+    ///
+    /// # Panics
+    ///
+    /// If `n` is zero.
+    pub fn chunks(&self, n: usize) -> impl Iterator<Item = &'a str> + '_ {
+        assert!(n > 0);
+        (0..self.len.div_ceil(n)).map(move |i| self.slice(i * n..(i + 1) * n))
+    }
+
+    /// The pieces with the byte each starts at, in order, from either end.
+    pub fn indices(&self) -> Indices<'_, 'a> {
+        Indices(self.iter())
+    }
+
     /// The bytes where pieces start, in order.
     pub fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
         self.bits.iter().enumerate().flat_map(|(w, &x)| {
@@ -193,7 +239,7 @@ impl<'a> Pieces<'a> {
     /// The pieces, in order, from either end.
     pub fn iter(&self) -> Iter<'_, 'a> {
         let first = self.bits.first().map_or(0, |w| w & !1);
-        Iter { pieces: self, left: self.len(), from: 0, front: (0, first), to: self.text.len(), back: (self.bits.len().saturating_sub(1), self.bits.last().copied().unwrap_or(0)) }
+        Iter { pieces: self, left: self.len(), index: 0, from: 0, front: (0, first), to: self.text.len(), back: (self.bits.len().saturating_sub(1), self.bits.last().copied().unwrap_or(0)) }
     }
 }
 
@@ -219,6 +265,8 @@ impl core::fmt::Debug for Pieces<'_> {
 pub struct Iter<'p, 'a> {
     pieces: &'p Pieces<'a>,
     left: usize,
+    /// Which piece the next is.
+    index: usize,
     /// Where the next piece starts, and the word of the bitmap the start after it is looked for in, with
     /// the bits of the starts up to here taken out.
     from: usize,
@@ -235,6 +283,7 @@ impl<'a> Iterator for Iter<'_, 'a> {
     fn next(&mut self) -> Option<&'a str> {
         if self.left == 0 { return None; }
         self.left -= 1;
+        self.index += 1;
         let from = self.from;
         // The last piece left ends where the other end has come to: a start is there for the others.
         self.from = if self.left == 0 { self.to } else {
@@ -253,6 +302,22 @@ impl<'a> Iterator for Iter<'_, 'a> {
     fn count(self) -> usize {
         self.left
     }
+
+    /// A few are stepped over, and more by one select.
+    fn nth(&mut self, n: usize) -> Option<&'a str> {
+        if n >= self.left {
+            self.left = 0;
+            return None;
+        }
+        if n >= FAR {
+            let at = self.pieces.offset(self.index + n).unwrap();
+            (self.left, self.index, self.from) = (self.left - n, self.index + n, at);
+            self.front = (at / 64, self.pieces.bits[at / 64] & (!1 << (at % 64)));
+        } else {
+            for _ in 0..n { self.next(); }
+        }
+        self.next()
+    }
 }
 
 impl<'a> DoubleEndedIterator for Iter<'_, 'a> {
@@ -266,6 +331,57 @@ impl<'a> DoubleEndedIterator for Iter<'_, 'a> {
         self.back = (w, x & !(1 << b));
         self.to = 64 * w + b;
         Some(&self.pieces.text[self.to..to])
+    }
+}
+
+/// How many pieces an iterator steps over one by one before it asks the directory.
+const FAR: usize = 8;
+
+/// The pieces of a text with the byte each starts at: [`Pieces::indices`].
+#[derive(Clone, Debug)]
+pub struct Indices<'p, 'a>(Iter<'p, 'a>);
+
+impl<'a> Iterator for Indices<'_, 'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        let at = self.0.from;
+        self.0.next().map(|piece| (at, piece))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+
+    fn count(self) -> usize {
+        self.0.left
+    }
+
+    fn nth(&mut self, n: usize) -> Option<(usize, &'a str)> {
+        let piece = self.0.nth(n)?;
+        Some((self.0.from - piece.len(), piece))
+    }
+}
+
+impl<'a> DoubleEndedIterator for Indices<'_, 'a> {
+    fn next_back(&mut self) -> Option<(usize, &'a str)> {
+        self.0.next_back().map(|piece| (self.0.to, piece))
+    }
+}
+
+impl ExactSizeIterator for Indices<'_, '_> {}
+impl core::iter::FusedIterator for Indices<'_, '_> {}
+
+/// Piece `k`.
+///
+/// # Panics
+///
+/// If the text has no such piece: [`Pieces::get`] says so with `None`.
+impl core::ops::Index<usize> for Pieces<'_> {
+    type Output = str;
+
+    fn index(&self, k: usize) -> &str {
+        self.get(k).unwrap_or_else(|| panic!("piece {k} of {}", self.len))
     }
 }
 

@@ -52,7 +52,7 @@ pub mod utf8;
 pub use chars::{Chars, Utf16, chars, utf16};
 pub use clusters::{Clusters, Segmenter, clusters};
 pub use lines::{Lines, lines};
-pub use pieces::{Iter, Pieces};
+pub use pieces::{Indices, Iter, Pieces};
 
 /// The version of Unicode the tables are of.
 pub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);
