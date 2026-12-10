@@ -632,6 +632,41 @@ pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bound
     }
 }
 
+/// The bitmap of a short text where the filter lets every chunk of it through, which is most short texts
+/// that are not ASCII: the filter of [`chunk`] alone, with none of what a pass keeps from chunk to chunk made
+/// for it, and the text read where it lies. A byte the text has not is not read: the load is masked, and it
+/// is zero. False where the filter stops a chunk, and then `bounds` are not to be used; nor are the bits
+/// past the text.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
+pub unsafe fn calm(t: &Tables, text: &[u8], bounds: &mut [u64]) -> bool {
+    assert!(bounds.len() >= text.len().div_ceil(64));
+    unsafe {
+        // The 64 bytes from byte `at` of the text, which may be before its start or past its end.
+        let from = |at: isize| {
+            let (lo, hi) = ((-at).clamp(0, 64), (text.len() as isize - at).clamp(0, 64));
+            let mask = if hi > lo { (!0u64 >> (64 - (hi - lo))) << lo } else { 0 };
+            _mm512_maskz_loadu_epi8(mask, text.as_ptr().wrapping_offset(at).cast())
+        };
+        let b = |x: u8| _mm512_set1_epi8(x as i8);
+        let two = |a: &[u8; 128]| [_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(a.as_ptr().add(64).cast())];
+        let (g, v, lo, len) = (_mm512_loadu_si512(t.g.as_ptr().cast()), two(&t.v), two(&t.lo), two(&t.len));
+        for (c, out) in bounds.iter_mut().enumerate().take(text.len().div_ceil(64)) {
+            let at = 64 * c as isize;
+            let (before, v0, v1, v2) = (from(at - 1), from(at), from(at + 1), from(at + 2));
+            let lead = _mm512_cmplt_epu8_mask(v0, b(0xE0));
+            let key = _mm512_permutexvar_epi8(v0, g);
+            let slot = _mm512_and_si512(_mm512_mask_add_epi8(key, !lead, key, v1), b(0x7F));
+            let last = _mm512_mask_blend_epi8(lead, v2, v1);
+            let of = |t: &[__m512i; 2]| _mm512_permutex2var_epi8(t[0], slot, t[1]);
+            let stopped = _mm512_or_si512(_mm512_subs_epu8(_mm512_sub_epi8(last, of(&lo)), of(&len)), _mm512_xor_si512(of(&v), v0));
+            if _mm512_testn_epi8_mask(stopped, b(0xFF)) != 0 { return false; }
+            let crlf = _mm512_testn_epi8_mask(_mm512_or_si512(_mm512_xor_si512(before, b(13)), _mm512_xor_si512(v0, b(10))), b(0xFF));
+            *out = _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf;
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

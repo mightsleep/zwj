@@ -432,8 +432,9 @@ impl Segmenter {
     }
 
     /// The bitmap of a short text, with nothing asked of the allocator and no lock taken: most texts a
-    /// program is handed are short. One that is ASCII is told by a look. Another goes through the kernel from
-    /// a copy on the stack, or by the table.
+    /// program is handed are short. One that is ASCII is told by a look. Another is asked of the kernel's
+    /// filter where it lies, and goes through the kernel from a copy on the stack where the filter stops
+    /// it; or it goes by the table.
     fn few(&self, text: &str) -> [u64; FEW / 64] {
         let (bytes, mut bits) = (text.as_bytes(), [0u64; FEW / 64]);
         if bytes.iter().all(|&b| b < 0x80 && b != b'\r') {
@@ -442,11 +443,16 @@ impl Segmenter {
         }
         #[cfg(target_arch = "x86_64")]
         if self.wide {
-            let mut buf = [0u8; BEFORE + FEW + AFTER];
-            buf[BEFORE..BEFORE + bytes.len()].copy_from_slice(bytes);
-            let chunks = bytes.len().div_ceil(64);
             // SAFETY: `with` saw the features the kernel is compiled for, which is what `wide` says.
-            unsafe { crate::kernel::kernel(&self.k, &buf, BEFORE, chunks, &mut bits) };
+            let chunks = bytes.len().div_ceil(64);
+            // The filter alone, where it lets the text through: no copy and nothing made for a pass.
+            // SAFETY, here and below: `with` saw the features the kernel is compiled for, which is what
+            // `wide` says.
+            if unsafe { !crate::kernel::calm(&self.k, bytes, &mut bits) } {
+                let mut buf = [0u8; BEFORE + FEW + AFTER];
+                buf[BEFORE..BEFORE + bytes.len()].copy_from_slice(bytes);
+                unsafe { crate::kernel::kernel(&self.k, &buf, BEFORE, chunks, &mut bits) };
+            }
             // The last chunk was read to its end, past the text.
             if bytes.len() % 64 != 0 { bits[chunks - 1] &= (1 << (bytes.len() % 64)) - 1; }
             return bits;
