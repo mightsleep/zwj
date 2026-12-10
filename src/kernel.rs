@@ -278,7 +278,7 @@ struct Seen { a: Block, b: Block, armed: bool, join: u64, odd: u64, ctl: bool, p
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
-unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, bool) {
+unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> u64 {
     unsafe {
         let ld = |d: isize| _mm512_loadu_si512(p.offset(d).cast());
         let (before, v0) = (ld(-1), ld(0));
@@ -516,7 +516,7 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, boo
             seen.jam = (l | v | t) >> 61 != 0;
             if seen.jam && seen.until < p.add(128) { seen.until = p.add(128); }
         }
-        (starts & !gone & !crlf & !join, false)
+        starts & !gone & !crlf & !join
     }
 }
 
@@ -525,7 +525,7 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, boo
 /// before any table is asked: a wrong guess costs little. What is left here is two blocks
 /// last seen and nothing of the emoji.
 #[inline(always)]
-unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> (u64, bool) {
+unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> u64 {
     unsafe {
         let ld = |d: isize| _mm512_loadu_si512(p.offset(d).cast());
         let (before, v0) = (ld(-1), ld(0));
@@ -553,7 +553,7 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> (u64, bool) {
             let out = _mm512_or_si512(_mm512_subs_epu8(_mm512_sub_epi8(last, at(&k.lo)), at(&k.len)), whose);
             if _mm512_testn_epi8_mask(out, b(0xFF)) == 0 {
                 seen.odd = 0; seen.fast = true;
-                return (_mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf & !carried, false);
+                return _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf & !carried;
             }
             seen.step = if (p as usize).wrapping_sub(seen.until as usize) < 64 * 4 { (2 * seen.step + 1).min(255) } else { 0 };
             seen.until = p.add(64 + 64 * seen.step);
@@ -609,34 +609,25 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> (u64, bool) {
         // The first code point of the chunk, a mark, after a control that is not ASCII and that began in a chunk gone
         // the fast way: nobody saw the control.
         if prev { let first = starts & starts.wrapping_neg(); if stick & first != 0 && has(&k.t.cp_ctrl, decode(back(p.add(first.trailing_zeros() as usize)))) { gone &= !first; } }
-        (starts & !gone & !crlf & !join, false)
+        starts & !gone & !crlf & !join
     }
 }
 
 
-/// The boundaries of the chunks `0..chunks` of the text at `buf[before..]`, a bit a byte into `bounds`,
-/// and into `good` a bit a chunk: whether the chunk is the kernel's. Every chunk is.
+/// The boundaries of the chunks `0..chunks` of the text at `buf[before..]`, a bit a byte into `bounds`.
 ///
 /// Reads 4 bytes before the text and, after the last chunk, 8 bytes. What the bytes before the text
 /// are matters to the bit of byte 0 alone.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
-pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bounds: &mut [u64], good: &mut [u64]) {
-    assert!(before >= 4 && buf.len() >= before + 64 * chunks + 8 && bounds.len() >= chunks && good.len() >= chunks.div_ceil(64));
+pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bounds: &mut [u64]) {
+    assert!(before >= 4 && buf.len() >= before + 64 * chunks + 8 && bounds.len() >= chunks);
     unsafe {
         let two = |a: &[u8; 128]| [_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(a.as_ptr().add(64).cast())];
         let k = K { t, start: buf.as_ptr().add(before), lo: two(&t.lo), len: two(&t.len), g: _mm512_loadu_si512(t.g.as_ptr().cast()), v: two(&t.v) };
         let none = Block { slot: _mm512_set1_epi8(-1), props: _mm512_setzero_si512(), row: [_mm512_setzero_si512(); 5], indic: false, idle: 0 };
         let mut seen = Seen { a: none, b: none, armed: false, join: 0, odd: 0, ctl: false, pre: false, jam: false, fast: false, prev: false, until: core::ptr::null(), step: 0 };
         let text = buf.as_ptr().add(before);
-        for (w, word) in good.iter_mut().enumerate().take(chunks.div_ceil(64)) {
-            let mut bits = 0u64;
-            for c in 64 * w..(64 * w + 64).min(chunks) {
-                let (b, other) = chunk(&k, &mut seen, text.add(64 * c));
-                *bounds.get_unchecked_mut(c) = b;
-                bits |= (!other as u64) << (c % 64);
-            }
-            *word = bits;
-        }
+        for (c, out) in bounds.iter_mut().enumerate().take(chunks) { *out = chunk(&k, &mut seen, text.add(64 * c)); }
     }
 }
 
@@ -659,24 +650,11 @@ mod tests {
         let mut buf = vec![0u8; 4];
         buf.extend_from_slice(text.as_bytes());
         buf.resize(4 + 64 * chunks + 128, 0);
-        let (mut bounds, mut good) = (vec![0u64; chunks], vec![0u64; chunks.div_ceil(64)]);
-        unsafe { kernel(&t, &buf, 4, chunks, &mut bounds, &mut good) };
+        let mut bounds = vec![0u64; chunks];
+        unsafe { kernel(&t, &buf, 4, chunks, &mut bounds) };
         let syms: Vec<Sym> = text.chars().map(|c| p[c as usize]).collect();
-        let want = crate::ucd::automaton_breaks(&syms);
-        let (mut checked, mut prev_good) = (0, true);
-        let mut at = text.char_indices().zip(want).peekable();
-        for c in 0..chunks {
-            let is_good = good[c / 64] >> (c % 64) & 1 == 1;
-            while let Some(&((i, ch), w)) = at.peek() {
-                if i >= 64 * c + 64 { break; }
-                at.next();
-                if is_good && prev_good {
-                    checked += 1;
-                    assert_eq!(bounds[c] >> (i % 64) & 1 == 1, w, "U+{:04X} at byte {i}", ch as u32);
-                }
-            }
-            prev_good = is_good;
+        for ((i, ch), want) in text.char_indices().zip(crate::ucd::automaton_breaks(&syms)) {
+            assert_eq!(bounds[i / 64] >> (i % 64) & 1 == 1, want, "U+{:04X} at byte {i}", ch as u32);
         }
-        assert!(checked > 3_000_000, "{checked} code points were the kernel's");
     }
 }

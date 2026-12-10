@@ -9,9 +9,8 @@
 
 use std::fs;
 use unicode_segmentation::UnicodeSegmentation;
-use zwj::classify::{Cache, Stats, Store, Tables, scalar, simd};
-use zwj::pipeline::{Pass2, bufs, pass2_tables, pipeline, words};
-use zwj::ucd::{Sym, automaton_breaks, classes, formula_breaks, props, table_bytes};
+use zwj::pipeline::bufs;
+use zwj::ucd::{Sym, automaton_breaks, classes, formula_breaks, props};
 
 fn ucd() -> Vec<Sym> {
     assert!(fs::exists("ucd/GraphemeBreakTest.txt").unwrap(), "no ucd/: run ./fetch-ucd.sh");
@@ -85,46 +84,28 @@ fn formula_agrees_with_the_machine() {
     }
 }
 
-// The passes.
+// The kernel.
 
-struct Kernel { p: Vec<Sym>, t: Tables, q: Pass2, k: zwj::kernel::Tables, resets: Vec<bool> }
+struct Kernel { p: Vec<Sym>, k: zwj::kernel::Tables }
 
-/// None, and a line on stderr, where the passes cannot run.
+/// None, and a line on stderr, where the kernel cannot run.
 fn kernel() -> Option<Kernel> {
     let have = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vbmi")
-        && is_x86_feature_detected!("avx512vbmi2") && is_x86_feature_detected!("avx512bitalg") && is_x86_feature_detected!("bmi2");
-    if !have { eprintln!("skipped: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); return None; }
+        && is_x86_feature_detected!("avx512bitalg") && is_x86_feature_detected!("bmi2");
+    if !have { eprintln!("skipped: no AVX-512 VBMI, BITALG and BMI2 here"); return None; }
     let p = ucd();
-    let t = Tables::from_bytes(&table_bytes(&p));
-    let q = pass2_tables(&t, &words(&t));
-    let (k, resets) = (zwj::kernel::Tables::new(&p), zwj::clusters::resets(&t.names));
-    Some(Kernel { p, t, q, k, resets })
+    let k = zwj::kernel::Tables::new(&p);
+    Some(Kernel { p, k })
 }
 
 fn offsets(bounds: &[u64]) -> Vec<usize> {
     bounds.iter().enumerate().flat_map(|(c, &x)| (0..64).filter(move |i| x >> i & 1 == 1).map(move |i| 64 * c + i)).collect()
 }
 
-/// Cluster starts by the three passes, and by the kernel with the passes after it.
-fn starts(k: &Kernel, text: &str) -> Vec<usize> {
-    let mut b = bufs(text);
-    pipeline(&k.t, &k.q, text, &mut b, &mut Stats::default());
-    let three = offsets(&b.bounds);
-    assert_eq!(direct_starts(k, text), three, "direct, {} bytes", text.len());
-    three
-}
-
-/// Cluster starts by the three passes alone.
-fn three_passes(k: &Kernel, text: &str) -> Vec<usize> {
-    let mut b = bufs(text);
-    pipeline(&k.t, &k.q, text, &mut b, &mut Stats::default());
-    offsets(&b.bounds)
-}
-
-/// Cluster starts by the kernel and the three passes on what it leaves.
+/// Cluster starts by the kernel.
 fn direct_starts(k: &Kernel, text: &str) -> Vec<usize> {
     let mut b = bufs(text);
-    unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
+    unsafe { zwj::pipeline::direct(&k.k, text, &mut b) };
     offsets(&b.bounds)
 }
 
@@ -134,33 +115,12 @@ fn machine_starts(p: &[Sym], text: &str) -> Vec<usize> {
 }
 
 #[test]
-fn classifier_knows_every_code_point() {
-    let Some(k) = kernel() else { return };
-    // Every scalar value in order, then every one next to a far neighbour,
-    // so that the row cache both hits and misses.
-    let mut text: String = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
-    let mut rnd = xorshift(0x2545_F491_4F6C_DD1D);
-    for _ in 0..400_000 { if let Some(c) = char::from_u32(rnd(0x110000) as u32) { text.push(c) } }
-    let len = text.len();
-    let mut buf = vec![0u8; 4];
-    buf.extend_from_slice(text.as_bytes());
-    buf.extend_from_slice(&[0u8; 128]);
-    let (mut want, mut got) = (vec![0u8; len], vec![0u8; buf.len()]);
-    scalar(&k.t, &text, &mut want);
-    unsafe { simd(&k.t, &buf, len, &mut Store(&mut got), &mut Stats::default()) };
-    for (i, c) in text.char_indices() {
-        let e = i + c.len_utf8() - 1;
-        assert_eq!(got[e], want[e], "U+{:04X} at byte {e}: {} is {}", c as u32, k.t.names[got[e] as usize], k.t.names[want[e] as usize]);
-    }
-}
-
-#[test]
-fn passes_pass_the_break_test() {
+fn kernel_passes_the_break_test() {
     let Some(k) = kernel() else { return };
     for (cps, want) in break_tests() {
         let Some(text) = cps.iter().map(|&c| char::from_u32(c)).collect::<Option<String>>() else { continue };
         let want: Vec<usize> = text.char_indices().zip(&want).filter(|(_, b)| **b).map(|((i, _), _)| i).collect();
-        assert_eq!(starts(&k, &text), want, "{cps:04X?}");
+        assert_eq!(direct_starts(&k, &text), want, "{cps:04X?}");
     }
 }
 
@@ -182,53 +142,52 @@ fn random_text(syms: &[Sym], of: &[Vec<char>], rnd: &mut impl FnMut(u64) -> u64,
 }
 
 #[test]
-fn passes_agree_with_the_machine() {
+fn kernel_agrees_with_the_machine() {
     let Some(k) = kernel() else { return };
     let (syms, of) = (classes(&k.p), samples(&k));
     let mut rnd = xorshift(0xD6E8_FEB8_6659_FD93);
-    assert_eq!(starts(&k, ""), [0usize; 0]);
+    assert_eq!(direct_starts(&k, ""), [0usize; 0]);
     for it in 0..20_000 {
         let text = random_text(&syms, &of, &mut rnd, if it % 10 == 0 { 3000 } else { 200 });
-        assert_eq!(starts(&k, &text), machine_starts(&k.p, &text), "string {it}: {:04X?}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
+        assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "string {it}: {:04X?}", text.chars().map(|c| c as u32).collect::<Vec<_>>());
     }
 }
 
-/// A stretch entered after a mark: the scan the mark is in the middle of is
-/// not lost, at any offset of the end of the run before it.
+/// A scan with marks in the middle of it is not lost, at any offset of a
+/// chunk's end.
 #[test]
-fn stretch_after_a_mark_keeps_the_scan() {
+fn a_scan_goes_on_over_marks() {
     let Some(k) = kernel() else { return };
     for seq in ["\u{1F469}\u{FE0F}\u{200D}\u{1F467}", "\u{915}\u{93C}\u{94D}\u{915}", "\u{915}\u{94D}\u{93C}\u{93C}\u{915}\u{94D}\u{1000}", "\u{915}\u{94D}\u{301}\u{915}", "\u{915}\u{94D}\u{200C}\u{915}", "\u{915}\u{94D}\u{93E}\u{915}", "\u{1F469}\u{301}\u{301}\u{200D}\u{1F467}"] {
         for pad in 0..130 {
             let text = format!("{}{seq}{}", "x".repeat(300 + pad), "y".repeat(300));
-            assert_eq!(direct_starts(&k, &text), three_passes(&k, &text), "{seq:?} pad {pad}");
+            assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "{seq:?} pad {pad}");
         }
     }
-    // Chunks of marks alone before the stretch: the scan is in the middle of them all.
+    // Chunks of marks alone: the scan is in the middle of them all.
     let marks = format!("\u{1F469}{}\u{200D}\u{1F467}", "\u{93C}".repeat(400));
     for pad in 0..130 {
         let text = format!("{}{marks}{}", "x".repeat(300 + pad), "y".repeat(300));
-        assert_eq!(direct_starts(&k, &text), three_passes(&k, &text), "marks, pad {pad}");
+        assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "marks, pad {pad}");
     }
     // A conjunct open over the end of a word of chunks, into a chunk of two scripts.
     for pad in 0..12 {
         let text = format!("{}\u{915}\u{94D}\u{915}{}{}", "x".repeat(4084 + pad), "я".repeat(40), "y".repeat(300));
-        assert_eq!(direct_starts(&k, &text), three_passes(&k, &text), "word, pad {pad}");
+        assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "word, pad {pad}");
     }
 }
 
-/// A stretch is entered after no linker, a mark or not: three linkers are
-/// letters (U+1CF5, U+1CF6, U+11A3A), and a stretch that steps back over
-/// chunks of flags to start after one would lose the conjunct it opens.
+/// Three linkers are letters (U+1CF5, U+1CF6, U+11A3A): the conjunct one
+/// opens is not lost over chunks of flags.
 #[test]
-fn stretch_after_a_linker_that_is_no_mark_keeps_the_scan() {
+fn a_linker_that_is_no_mark_opens_a_conjunct() {
     let Some(k) = kernel() else { return };
     let flags = "\u{1F1E8}\u{1F1FF}".repeat(60);
     for linker in ["\u{11A3A}", "\u{1CF5}", "\u{1CF6}", "\u{94D}"] {
         for between in ["", "\u{200D}"] {
             for pad in 0..130 {
                 let text = format!("{}{linker}{between}\u{915}{flags}\u{600}{}", "x".repeat(300 + pad), "y".repeat(300));
-                assert_eq!(direct_starts(&k, &text), three_passes(&k, &text), "{linker:?} {between:?} pad {pad}");
+                assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "{linker:?} {between:?} pad {pad}");
             }
         }
     }
@@ -244,16 +203,15 @@ fn conjunct_through_a_chunk_of_joiners_stays_open() {
         for n in [22, 23, 24, 30, 43, 44, 45, 66, 90] {
             for pad in 0..130 {
                 let text = format!("{}\u{915}\u{94D}{}\u{915}{}", "x".repeat(300 + pad), marks.repeat(n), "y".repeat(300));
-                assert_eq!(direct_starts(&k, &text), three_passes(&k, &text), "{marks:?} {n} times, pad {pad}");
+                assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "{marks:?} {n} times, pad {pad}");
             }
         }
     }
 }
 
 /// A mark after a control starts a cluster, after anything else it does not,
-/// at every offset in a chunk and across its end, and the kernel takes
-/// every chunk itself: the controls of ASCII it sees in the bytes, the
-/// others in their blocks.
+/// at every offset in a chunk and across its end: the controls of ASCII
+/// the kernel sees in the bytes, the others in their blocks.
 #[test]
 fn a_mark_after_a_control_starts_a_cluster() {
     let Some(k) = kernel() else { return };
@@ -262,10 +220,7 @@ fn a_mark_after_a_control_starts_a_cluster() {
             for pad in 0..70 {
                 for fill in ["x", "я", "中"] {
                     let text = format!("{}{before}{mark}{}", fill.repeat(60 + pad), "y".repeat(200));
-                    assert_eq!(direct_starts(&k, &text), three_passes(&k, &text), "{before:?} {mark:?} after {} of {fill}", 60 + pad);
-                    let (mut b, mut stretches) = (bufs(&text), 0);
-                    unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, &text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut stretches) };
-                    assert_eq!(stretches, 0, "{before:?} {mark:?} after {} of {fill}: left to the passes", 60 + pad);
+                    assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "{before:?} {mark:?} after {} of {fill}", 60 + pad);
                 }
             }
         }
@@ -274,8 +229,7 @@ fn a_mark_after_a_control_starts_a_cluster() {
 
 /// Prepend takes the boundary after it away, but before a control; of two
 /// bytes and of four, one and several, before every kind of code point, at
-/// every offset in a chunk and across its end. And the kernel takes every
-/// chunk itself.
+/// every offset in a chunk and across its end.
 #[test]
 fn prepend_takes_the_boundary_after_it() {
     let Some(k) = kernel() else { return };
@@ -285,9 +239,6 @@ fn prepend_takes_the_boundary_after_it() {
                 for fill in ["x", "я", "中"] {
                     let text = format!("{}{pre}{after}{}", fill.repeat(58 + pad), "y".repeat(200));
                     assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "{pre:?} {after:?} after {} of {fill}", 58 + pad);
-                    let (mut b, mut stretches) = (bufs(&text), 0);
-                    unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, &text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut stretches) };
-                    assert_eq!(stretches, 0, "{pre:?} {after:?} after {} of {fill}: left to the passes", 58 + pad);
                 }
             }
         }
@@ -297,7 +248,7 @@ fn prepend_takes_the_boundary_after_it() {
 /// Hangul, as jamo and as syllables and as both: every pair of the five
 /// classes, of each block that has them and of the vowels of four bytes,
 /// at every offset in a chunk and across its end, with a mark and with
-/// nothing between. And the kernel takes every chunk itself.
+/// nothing between.
 #[test]
 fn hangul_joins_by_its_phases() {
     let Some(k) = kernel() else { return };
@@ -309,20 +260,17 @@ fn hangul_joins_by_its_phases() {
                 for between in ["", "\u{301}"] {
                     let text = format!("{}{a}{between}{b}{b}{a}{}", fill.repeat(58 + pad), "y".repeat(200));
                     assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "{a:?} {between:?} {b:?} after {} of {fill}", 58 + pad);
-                    let (mut bf, mut stretches) = (bufs(&text), 0);
-                    unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, &text, &mut bf, &mut Stats::default(), &mut Cache::new(), &mut stretches) };
-                    assert_eq!(stretches, 0, "{a:?} {b:?} after {} of {fill}: left to the passes", 58 + pad);
                 }
             }
         }
     }
 }
 
-/// Long stretches the kernel takes, of every UTF-8 length and with the line
-/// ends in them, and between them short ones of anything: every way into a
-/// stretch and out of it, at every byte of a chunk.
+/// Long runs of one script, of every UTF-8 length and with the line
+/// ends in them, and between them short ones of anything: every way into
+/// the fast way and out of it, at every byte of a chunk.
 #[test]
-fn levels_agree_with_the_machine() {
+fn long_runs_agree_with_the_machine() {
     let Some(k) = kernel() else { return };
     let (syms, of) = (classes(&k.p), samples(&k));
     let plain: Vec<char> = "a z\n\r.é©яд—、むﾊ中あア한힣😀🙂\u{20000}".chars().collect();
@@ -348,7 +296,7 @@ fn corpus_agrees_with_unicode_segmentation() {
     if files.is_empty() { eprintln!("skipped: corpus/ is empty; any UTF-8 text will do"); }
     for f in files {
         let text = fs::read_to_string(&f).unwrap();
-        let ours = starts(&k, &text);
+        let ours = direct_starts(&k, &text);
         assert_eq!(ours, machine_starts(&k.p, &text), "{}: the machine", f.display());
         let theirs: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
         assert_eq!(ours.len(), theirs.len(), "{}: clusters", f.display());
@@ -359,8 +307,8 @@ fn corpus_agrees_with_unicode_segmentation() {
 /// A long text of paragraphs, each over a few classes of `pool`: of a class
 /// one code point, three or forty, alone or in runs, the same one over or
 /// others of its class; and between paragraphs now and then a run of plain
-/// text. Long, so that the kernel has runs of chunks to take and stretches
-/// to leave between them; in runs, so that a scan crosses chunks.
+/// text. Long, so that the kernel has runs of chunks for its fast way and
+/// others between them; in runs, so that a scan crosses chunks.
 fn random_paragraphs(k: &Kernel, pool: &[Sym], seed: u64, bytes: usize) -> String {
     let mut rnd = xorshift(seed);
     let of = |s: Sym| -> Vec<char> { (0..0x110000u32).filter_map(char::from_u32).filter(|&c| k.p[c as usize] == s).collect() };
@@ -391,7 +339,7 @@ fn random_paragraphs(k: &Kernel, pool: &[Sym], seed: u64, bytes: usize) -> Strin
 /// Random texts, long ones, against `unicode-segmentation`: every class;
 /// the classes the kernel may take a chunk of; what an emoji is spelled
 /// with; the scripts with conjuncts; and conjuncts among flags, of which
-/// there are more texts: a stretch entered after a linker that is a letter
+/// there are more texts: a conjunct opened by a linker that is a letter
 /// came up in one of forty.
 #[test]
 fn random_texts_agree_with_unicode_segmentation() {
@@ -420,8 +368,8 @@ fn random_texts_agree_with_unicode_segmentation() {
 }
 
 /// Emoji as they are spelled, between words, at every offset of a chunk and
-/// over the end of a word of chunks: the kernel takes the chunks, and what
-/// it says of them is what the machine says. A joiner between pictographs
+/// over the end of a word of chunks: what the kernel says of them is what
+/// the machine says. A joiner between pictographs
 /// the lookup has and ones it has not, Extend of each kind before a joiner,
 /// what is no pictograph on either side, flags in runs of every parity,
 /// keycaps, tags, a mark after a control, and a text of another script
@@ -439,7 +387,6 @@ fn kernel_takes_emoji() {
         "👩\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}\u{200D}👩",
     ];
     let mut rnd = xorshift(11);
-    let (mut taken, mut chunks) = (0, 0);
     for round in 0..600 {
         // Words short enough that most chunks hold an emoji, long enough that some do not.
         let mut text = "x".repeat(round % 67);
@@ -448,23 +395,8 @@ fn kernel_takes_emoji() {
             text.push_str(&"word ".repeat(rnd(4) as usize)[..]);
             if rnd(5) == 0 { text.push_str("слово "); }
         }
-        let want = machine_starts(&k.p, &text);
-        assert_eq!(direct_starts(&k, &text), want, "round {round}");
-        // The kernel alone: a chunk it takes after another it takes is the machine's.
-        let n = text.len().div_ceil(64);
-        let (b, mut bounds, mut good) = (bufs(&text), vec![0u64; n], vec![0u64; n.div_ceil(64)]);
-        unsafe { zwj::kernel::kernel(&k.k, &b.buf, zwj::pipeline::BEFORE, n, &mut bounds, &mut good) };
-        for c in 1..n - 1 {
-            if good[c / 64] >> (c % 64) & 1 == 0 || good[(c - 1) / 64] >> ((c - 1) % 64) & 1 == 0 { continue; }
-            let mut m = 0u64;
-            for &i in want.iter().filter(|&&i| i / 64 == c) { m |= 1 << (i % 64); }
-            assert_eq!(bounds[c], m, "round {round}, chunk {c}: {:?}", &text[text.floor_char_boundary(64 * c - 8)..text.ceil_char_boundary((64 * c + 72).min(text.len()))]);
-            taken += 1;
-        }
-        chunks += n;
+        assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "round {round}");
     }
-    // Every chunk but the first and the last of a text, which are not asked.
-    assert_eq!(taken + 2 * 600, chunks);
     // A joiner that ends a word of chunks, and a conjunct open into a chunk with an emoji in it.
     for a in 0..3 {
         let text = format!("{}👩\u{200D}🚀{}", "x".repeat(64 * 64 + a - 7), " word".repeat(40));
@@ -487,7 +419,7 @@ fn padding_is_read_not_trusted() {
         let n = b.buf.len();
         b.buf[..4].copy_from_slice(front);
         for (i, x) in b.buf[n - 128..].iter_mut().enumerate() { *x = back[i % back.len()]; }
-        unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut 0) };
+        unsafe { zwj::pipeline::direct(&k.k, text, &mut b) };
         let mut bits: Vec<u64> = b.bounds[..text.len().div_ceil(64)].to_vec();
         if let Some(w) = bits.first_mut() { *w |= 1; }
         bits
@@ -517,11 +449,10 @@ fn padding_is_read_not_trusted() {
     }
 }
 
-/// The arrays a pass works in are written before they are read: after a
-/// longer text of another script, and full of ones, they give what new
-/// ones give. So they can be kept from one text to the next.
+/// What a pass works in can be kept from one text to the next: after a
+/// longer text of another script it gives what new arrays give.
 #[test]
-fn work_arrays_are_written_before_they_are_read() {
+fn work_arrays_are_kept_between_texts() {
     let Some(k) = kernel() else { return };
     let parts = ["word ", "e\u{301}", "🇨🇿", "🇩", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "ᄀ", "\r\n", "\u{301}", "🚀", "中文", "\u{600}", "สวัสดี"];
     let mut seed = 33u64;
@@ -536,12 +467,7 @@ fn work_arrays_are_written_before_they_are_read() {
     let mut kept = zwj::pipeline::Bufs::default();
     for (i, text) in texts.iter().enumerate() {
         kept.copy(text);
-        // Every third time over ones, else over what the text before left.
-        if i % 3 == 0 {
-            kept.cps.fill(0xFF);
-            for v in [&mut kept.starts, &mut kept.brk, &mut kept.plain, &mut kept.fast] { v.fill(!0); }
-        }
-        unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, text, &mut kept, &mut Stats::default(), &mut Cache::new(), &mut 0) };
+        unsafe { zwj::pipeline::direct(&k.k, text, &mut kept) };
         assert_eq!(kept.bounds.len(), text.len().div_ceil(64));
         assert!(offsets(&kept.bounds) == direct_starts(&k, text), "text {i} of {} bytes", text.len());
     }

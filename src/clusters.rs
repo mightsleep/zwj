@@ -9,8 +9,8 @@
 //! such a code point and starts there, as at the start of a text. The same
 //! lets a whole text be passed where it lies and not from a copy.
 
-use crate::classify::{Cache, Stats, Tables};
-use crate::pipeline::{AFTER, BEFORE, Bufs, Pass2, direct_on, pass2_tables, words};
+use crate::classify::Tables;
+use crate::pipeline::{AFTER, BEFORE, Bufs, direct_on};
 use crate::pieces::Pieces;
 use crate::ucd::{GCBS, INCBS, START, Sym, intern, step};
 use core::ops::Range;
@@ -20,7 +20,6 @@ use hakmem::Words;
 /// The tables of the passes, built once.
 pub struct Segmenter {
     t: Tables,
-    q: Pass2,
     k: crate::kernel::Tables,
     /// Per class id: the state after a code point of the class is one,
     /// whatever the state before it.
@@ -60,24 +59,23 @@ pub fn resets(names: &[String]) -> Vec<bool> {
 }
 
 impl Segmenter {
-    /// From the tables of the classifier; `None` on a machine the passes
-    /// cannot run on: they need AVX-512 with VBMI, VBMI2 and BITALG, and BMI2.
+    /// From the table of classes; `None` on a machine the kernel cannot
+    /// run on: it needs AVX-512 with VBMI and BITALG, and BMI2.
     pub fn new(t: Tables) -> Option<Segmenter> {
         let have = is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vbmi")
-            && is_x86_feature_detected!("avx512vbmi2")
             && is_x86_feature_detected!("avx512bitalg")
             && is_x86_feature_detected!("bmi2");
         have.then(|| {
-            let (q, k, resets) = (pass2_tables(&t, &words(&t)), crate::kernel::Tables::from_classes(&t), resets(&t.names));
-            Segmenter { t, q, k, resets, copy_below: 1 << 14, kept: Mutex::new(Bufs::default()) }
+            let (k, resets) = (crate::kernel::Tables::from_classes(&t), resets(&t.names));
+            Segmenter { t, k, resets, copy_below: 1 << 14, kept: Mutex::new(Bufs::default()) }
         })
     }
 
     /// Texts of fewer bytes than this are passed from a copy: where a text
-    /// lies its ends are passed apart from its middle, three passes for
-    /// one, and under some 16 KiB, the default, the copy costs less.
+    /// lies its ends are passed apart from its middle, and under some
+    /// 16 KiB, the default, the copy costs less.
     pub fn copy_below(self, bytes: usize) -> Segmenter {
         Segmenter { copy_below: bytes, ..self }
     }
@@ -109,9 +107,8 @@ impl Segmenter {
 
     /// The pass over a text in `buf`, as `direct_on` wants it.
     fn pass(&self, text: &str, buf: &[u8], b: &mut Bufs) {
-        let (mut st, mut segs) = (Stats::default(), 0);
         // SAFETY: `new` saw the features the passes are compiled for.
-        unsafe { direct_on(&self.t, &self.q, &self.k, &self.resets, text, buf, b, &mut st, &mut Cache::new(), &mut segs) };
+        unsafe { direct_on(&self.k, text, buf, b) };
     }
 
     /// A bit at every byte of `text` where a cluster starts, from a copy of it.

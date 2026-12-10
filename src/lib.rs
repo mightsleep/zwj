@@ -18,9 +18,7 @@
 pub mod classify;
 pub mod clusters;
 pub mod lines;
-pub mod deposit;
 pub mod kernel;
-pub mod masks;
 pub mod pieces;
 pub mod pipeline;
 pub mod rules;
