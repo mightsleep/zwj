@@ -16,6 +16,9 @@ use hakmem::rank9::Rank9;
 /// A text cut into pieces, and a bit at the byte where each starts: the
 /// first at byte 0. Offsets are bytes of the text, indices count pieces
 /// from 0.
+/// How many words of the bitmap a question about a neighbour looks at before it asks the directory.
+const NEAR: usize = 4;
+
 pub struct Pieces<'a> {
     text: &'a str,
     bits: Vec<u64>,
@@ -64,12 +67,28 @@ impl<'a> Pieces<'a> {
     /// holds the byte starts. `at` is at most the length of the text.
     pub fn floor(&self, at: usize) -> usize {
         assert!(at <= self.text.len());
-        if at == self.text.len() { at } else { self.offset(self.index(at)).unwrap() }
+        if at == self.text.len() { return at; }
+        // Near at hand in nearly every text: the words at and before the byte, a few of them.
+        let (w, b) = (at / 64, at % 64);
+        let mut x = self.bits[w] & (!0 >> (63 - b));
+        for back in 0..NEAR.min(w + 1) {
+            if x != 0 { return 64 * (w - back) + 63 - x.leading_zeros() as usize; }
+            if back < w { x = self.bits[w - back - 1]; }
+        }
+        self.offset(self.index(at)).unwrap()
     }
 
     /// The first boundary at or after byte `at`.
     pub fn ceil(&self, at: usize) -> usize {
         assert!(at <= self.text.len());
+        let (w, b) = (at / 64, at % 64);
+        if w == self.bits.len() { return self.text.len(); }
+        let mut x = self.bits[w] >> b << b;
+        for on in 0..NEAR {
+            if x != 0 { return 64 * (w + on) + x.trailing_zeros() as usize; }
+            if w + on + 1 == self.bits.len() { return self.text.len(); }
+            x = self.bits[w + on + 1];
+        }
         self.offset(self.dir().rank(at)).unwrap()
     }
 
@@ -96,13 +115,13 @@ impl<'a> Pieces<'a> {
     /// The byte where piece `k` starts; the length of the text for the
     /// one after the last, `None` further on.
     pub fn offset(&self, k: usize) -> Option<usize> {
-        self.dir().select(k).or((k == self.count()).then_some(self.text.len()))
+        self.dir().select(k).or_else(|| (k == self.count()).then_some(self.text.len()))
     }
 
     /// Piece `k`.
     pub fn get(&self, k: usize) -> Option<&'a str> {
         let from = self.offset(k).filter(|&i| i < self.text.len())?;
-        Some(&self.text[from..self.offset(k + 1).unwrap()])
+        Some(&self.text[from..self.ceil(from + 1)])
     }
 
     /// The pieces `range`, as much of it as the text has.
