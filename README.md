@@ -197,6 +197,16 @@ assert!(clusters.iter().rev().eq(["!", "🇨🇿", "e\u{301}"]));
 let lines = zwj::lines("one\r\ntwo\nthree");
 assert_eq!((lines.len(), lines.get(1)), (3, Some("two\n")));
 
+// Where a cursor is, as an editor says it: the line, and the clusters of the line before it.
+let (text, cursor) = ("one\ne\u{301}🇨🇿!", 15);
+let (lines, clusters) = (zwj::lines(text), zwj::clusters(text));
+assert_eq!((lines.index(cursor), clusters.count_in(lines.floor(cursor)..cursor)), (1, 2));
+
+let chars = zwj::chars("naïve 🇨🇿");
+assert_eq!((chars.len(), chars.get(2)), (8, Some("ï")));
+let units = zwj::utf16("a🇨🇿b");
+assert_eq!((units.at(9), units.byte(5)), (5, Some(9)));
+
 assert!(zwj::utf8::valid("🇨🇿".as_bytes()));
 ```
 
@@ -207,7 +217,10 @@ of these reads the text again, and the directory is made by the first
 of them that needs it: counting and iterating do not. `zwj::clusters` keeps one segmenter for
 all its calls; `Segmenter::new` makes one to keep yourself, and its
 `clusters_in` gives the clusters of a range of a text without passing
-the rest. `zwj::lines` cuts a text into lines the same way, and
+the rest. `zwj::lines` cuts a text into lines the same way and
+`zwj::chars` into code points, so the n-th of either is found without a
+walk from the start; `zwj::utf16` turns an offset in bytes into one in
+units of UTF-16 and back, which is what an editor's protocol asks.
 `zwj::utf8` says whether bytes are a text and how long it is in code
 points and in units of UTF-16. `zwj::UNICODE_VERSION` is the Unicode
 the tables are of.

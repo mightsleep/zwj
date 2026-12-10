@@ -50,6 +50,13 @@ fn check(c: &Clusters, text: &str) {
         assert_eq!(c.prefix(k), &text[..at]);
     }
     assert_eq!((c.offset(want.len()), c.offset(want.len() + 1), c.get(want.len())), (Some(text.len()), None, None));
+    // How many start in a range of bytes: every range of a short text, and of a long one those from a few places.
+    let step = text.len() / 40 + 1;
+    for from in (0..=text.len()).step_by(step) {
+        for to in (from..=text.len()).step_by(if text.len() < 200 { 1 } else { step }).chain([text.len()]) {
+            assert_eq!(c.count_in(from..to), want.iter().filter(|w| (from..to).contains(&w.0)).count(), "count in {from}..{to}");
+        }
+    }
     assert_eq!((c.prefix(want.len()), c.prefix(usize::MAX)), (text, text));
     // Every byte, a boundary or not, against a search of the list.
     for at in 0..=text.len() {
@@ -263,4 +270,35 @@ fn threads_share_a_segmenter() {
             });
         }
     });
+}
+
+/// Code points and units of UTF-16, against the standard library's walk.
+#[test]
+fn code_points_and_units_of_utf16_are_where_the_walk_finds_them() {
+    let mut texts: Vec<String> = ["", "a", "é", "한", "😀", "a😀", "😀a", "naïve 🇨🇿"].map(String::from).to_vec();
+    // A code point of every length at every place of a chunk and across its end.
+    for pad in 0..70 {
+        for unit in ["é", "한", "😀", "😀😀é"] { texts.push(format!("{}{unit}{}", "a".repeat(pad), "b".repeat(pad % 3))); }
+    }
+    for f in std::fs::read_dir("corpus").into_iter().flatten() {
+        let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+        texts.push(text[..text.floor_char_boundary(5000)].to_string());
+    }
+    for text in &texts {
+        let want: Vec<(usize, &str)> = text.char_indices().map(|(i, c)| (i, &text[i..i + c.len_utf8()])).collect();
+        let chars = zwj::chars(text);
+        assert!(chars.len() == want.len() && chars.iter().eq(want.iter().map(|w| w.1)) && chars.offsets().eq(want.iter().map(|w| w.0)));
+        for (k, &(at, c)) in want.iter().enumerate() {
+            assert_eq!((chars.offset(k), chars.get(k), chars.index(at + c.len() - 1), chars.count_in(0..at)), (Some(at), Some(c), k, k));
+        }
+        let units = zwj::utf16(text);
+        assert_eq!((units.len(), units.at(text.len()), units.byte(units.len()), units.byte(units.len() + 1)), (text.encode_utf16().count(), units.len(), Some(text.len()), None));
+        let mut before = 0;
+        for (i, c) in text.char_indices() {
+            for inside in 0..c.len_utf8() { assert_eq!(units.at(i + inside), before, "units before byte {}", i + inside); }
+            for unit in 0..c.len_utf16() { assert_eq!(units.byte(before + unit), Some(i), "byte of unit {}", before + unit); }
+            before += c.len_utf16();
+        }
+        assert!(!format!("{units:?}").is_empty());
+    }
 }

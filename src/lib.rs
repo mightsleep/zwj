@@ -2,8 +2,9 @@
 //!
 //! A text is cut into [`Pieces`] by a bitmap, a bit at the byte where each piece starts, and what is asked
 //! of a text in clusters or in lines is asked of the bitmap: how many there are, where the fifth starts,
-//! which one a byte is in, where a cursor goes next. [`clusters`] cuts a text into its clusters and [`lines`]
-//! into its lines; [`utf8`] says whether bytes are a text, for one that comes as bytes.
+//! which one a byte is in, where a cursor goes next. [`clusters`] cuts a text into its clusters, [`lines`]
+//! into its lines and [`chars`] into its code points; [`utf16`] tells an offset in bytes from one in units
+//! of UTF-16 and back; [`utf8`] says whether bytes are a text, for one that comes as bytes.
 //!
 //! With AVX-512 (VBMI and BITALG) and BMI2 the clusters are found by a kernel that passes the bytes 64 a
 //! step; on any other machine by the rules as a table, eight bytes a step where the text lets them. The
@@ -19,6 +20,11 @@
 //! let lines = zwj::lines("one\r\ntwo\nthree");
 //! assert_eq!((lines.len(), lines.get(1)), (3, Some("two\n")));
 //! assert_eq!(lines.index(6), 1);
+//!
+//! // Where a cursor is, as an editor says it: the line, and the clusters of the line before it.
+//! let (text, cursor) = ("one\ne\u{301}🇨🇿!", 15);
+//! let (lines, clusters) = (zwj::lines(text), zwj::clusters(text));
+//! assert_eq!((lines.index(cursor), clusters.count_in(lines.floor(cursor)..cursor)), (1, 2));
 //! ```
 #![warn(missing_docs, missing_debug_implementations)]
 
@@ -37,11 +43,13 @@ pub mod rules;
 #[doc(hidden)]
 pub mod ucd;
 
+mod chars;
 mod clusters;
 mod lines;
 mod pieces;
 pub mod utf8;
 
+pub use chars::{Chars, Utf16, chars, utf16};
 pub use clusters::{Clusters, Segmenter, clusters};
 pub use lines::{Lines, lines};
 pub use pieces::{Iter, Pieces};

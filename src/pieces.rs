@@ -130,6 +130,21 @@ impl<'a> Pieces<'a> {
         (at > 0).then(|| self.floor(at - 1))
     }
 
+    /// How many pieces start in the bytes `range`: the pieces between two boundaries, and the column of a
+    /// cursor where the range is from the start of its line to it. A few words of the bitmap are counted as
+    /// they are, and more by the directory.
+    pub fn count_in(&self, range: Range<usize>) -> usize {
+        assert!(range.start <= range.end && range.end <= self.text.len());
+        let (from, to) = (range.start / 64, range.end / 64);
+        if to - from >= NEAR {
+            let before = |at: usize| if at == self.text.len() { self.len } else { self.dir().rank(at) };
+            return before(range.end) - before(range.start);
+        }
+        // Up to the bit of `range.end` in the last word, and from the bit of `range.start` in the first.
+        let word = |w: usize| self.bits.get(w).map_or(0, |&x| if w == to { x & !(!0 << (range.end % 64)) } else { x });
+        (from..=to).map(|w| if w == from { word(w) >> (range.start % 64) } else { word(w) }.count_ones() as usize).sum()
+    }
+
     /// The index of the piece that holds byte `at`, which is less than
     /// the length of the text.
     pub fn index(&self, at: usize) -> usize {
