@@ -17,7 +17,7 @@ use core::ops::Range;
 use std::sync::Mutex;
 use hakmem::Words;
 
-/// The tables of the passes, built once.
+/// The tables of the kernel, built once.
 pub struct Segmenter {
     t: Tables,
     k: crate::kernel::Tables,
