@@ -30,7 +30,7 @@ pub struct Segmenter {
     /// Whether the kernel can run here.
     wide: bool,
     /// What the way without the kernel tells calm code points by, made when it is first gone.
-    calm: std::sync::OnceLock<Calm>,
+    soft: std::sync::OnceLock<Soft>,
     /// What a pass works in, kept from one text to the next. A lock that
     /// is never waited for: a call that finds it taken works in its own.
     kept: Mutex<Bufs>,
@@ -105,52 +105,89 @@ impl Segmenter {
     /// by the rules as a table. The answers of [`new`](Self::new), slower.
     pub fn portable(t: Tables) -> Segmenter {
         let (k, resets, machine) = (crate::kernel::Tables::from_classes(&t), resets(&t.names), Machine::new(&t.names));
-        Segmenter { t, k, resets, copy_below: 1 << 14, machine, wide: false, calm: std::sync::OnceLock::new(), kept: Mutex::new(Bufs::default()) }
+        Segmenter { t, k, resets, copy_below: 1 << 14, machine, wide: false, soft: std::sync::OnceLock::new(), kept: Mutex::new(Bufs::default()) }
     }
 
-    /// The code points that are calm, and what tells them from bytes. After a calm code point a cluster
-    /// starts at any calm one, and the machine forgets what was before: so a run of them needs no machine.
-    /// Worked out from the table: the classes that forget, less the smaller class of every two that join.
-    fn calm(&self) -> Calm {
+    /// What the way without the kernel knows of a code point from its bytes: whether it is soft, and what
+    /// kind. A soft code point is calm, or it is a mark that sticks, or a consonant that a linker joins. Calm:
+    /// after a calm code point a cluster starts at any calm one and the machine forgets what was before;
+    /// worked out from the table, the classes that forget less the smaller class of every two that join.
+    fn soft(&self) -> Soft {
         let (m, n) = (&self.machine, self.machine.classes);
+        let (syms, states) = reach(&self.t.names);
         let after = |c: usize| usize::from(m.next[c] & 0x7F);
         let mut size = vec![0usize; n];
         for &r in &self.t.block_row { for &c in &self.t.rows[r as usize] { size[c as usize] += 1; } }
-        let mut class: Vec<bool> = self.resets.clone();
+        let mut calm: Vec<bool> = self.resets.clone();
         loop {
-            let pair = (0..n).flat_map(|a| (0..n).map(move |b| (a, b))).find(|&(a, b)| class[a] && class[b] && m.next[after(a) * n + b] >> 7 == 0);
+            let pair = (0..n).flat_map(|a| (0..n).map(move |b| (a, b))).find(|&(a, b)| calm[a] && calm[b] && m.next[after(a) * n + b] >> 7 == 0);
             let Some((a, b)) = pair else { break };
-            class[if size[a] < size[b] { a } else { b }] = false;
+            calm[if size[a] < size[b] { a } else { b }] = false;
         }
-        let mut c = Calm { points: Box::new([0; 1024]), lead: [0; 256], pairs: Box::new([0; 1024]) };
-        for b in 0..1024 { for (i, &x) in self.t.rows[self.t.block_row[b] as usize].iter().enumerate() { c.points[b] |= u64::from(class[x as usize]) << i; } }
-        let all = |b: usize| c.points[b] == !0;
-        for b in 0..256usize {
-            c.lead[b] = match b { 0..0x80 => (c.points[b >> 6] >> (b & 63) & 1) as u8, 0x80..0xC0 => 1, 0xC0..0xE0 => all(b & 0x1F) as u8, 0xE0..0xF0 => ((b & 0xF) << 6..((b & 0xF) << 6) + 64).all(all) as u8, _ => 0 };
-        }
-        for p in 0..65536usize {
-            let (b0, b1) = (p & 0xFF, p >> 8);
-            let whole = match b0 {
-                0..0x80 => c.lead[b0] == 1,
-                0x80..0xC0 => true,
-                // Two bytes are the code point but for its top bits.
-                0xC0..0xE0 => c.points[b0 & 0x1F] >> (b1 & 0x3F) & 1 == 1,
-                0xE0..0xF0 => all((b0 & 0xF) << 6 | b1 & 0x3F),
-                _ => false,
-            };
-            c.pairs[p / 64] |= u64::from(whole) << (p % 64);
-        }
-        c
+        let kind: Vec<u8> = syms.iter().enumerate().map(|(c, x)| {
+            let stick = matches!(x.gcb, "Extend" | "SpacingMark");
+            if !(calm[c] || stick) { return 0; }
+            OK | if stick { STICK } else { 0 } | if stick && x.incb == "Linker" { LNK } else { 0 } | if stick && x.incb == "Extend" { IEXT } else { 0 } | if calm[c] && x.incb == "Consonant" { CONS } else { 0 }
+        }).collect();
+        let of = |c: usize| kind[self.class(char::from_u32(c as u32).unwrap_or('\u{FFFD}'))];
+        let mut s = Soft { kind: kind.clone(), armed: Vec::new(), magic: Box::new([0; 256]), table: Box::new([0; 1 << MB]) };
+        // Black magic, as for a rook: the bits of a code point that its kind can hang on, the lead and the low six
+        // of the two bytes after it, are kept and the rest made ones; one multiplication by a number of the lead
+        // and a shift bring them to an index, and one read gives the kind.
+        let keys = |l: usize| -> Vec<(u64, u8)> {
+            let mut v = Vec::with_capacity(4096);
+            for c1 in 0..64usize {
+                for c2 in 0..64usize {
+                    let k = match l {
+                        0..0x80 => of(l),
+                        0x80..0xC0 => OK,
+                        0xC0 | 0xC1 => ANY,
+                        0xC2..0xE0 => of((l & 0x1F) << 6 | c1),
+                        0xE0..0xF0 => { let cp = (l & 0xF) << 12 | c1 << 6 | c2; if cp < 0x800 || (0xD800..0xE000).contains(&cp) { ANY } else { of(cp) } }
+                        _ => 0,
+                    };
+                    if k != ANY { v.push((l as u64 | (c1 as u64) << 8 | (c2 as u64) << 16 | !MASK, k)); }
+                }
+            }
+            v
+        };
+        let leads: Vec<Vec<(u64, u8)>> = (0..256).map(keys).collect();
+        // The numbers as they were looked for once; looked for again only where the tables have moved under them.
+        let (magic, table) = match place(&leads, &MAGIC) {
+            Some(table) => (Box::new(MAGIC), table),
+            None => {
+                let magic = search(&leads);
+                if std::env::var_os("ZWJ_MAGIC").is_some() { eprintln!("const MAGIC: [u64; 256] = {magic:#x?};"); }
+                let table = place(&leads, &magic).unwrap();
+                (magic, table)
+            }
+        };
+        s.magic = magic;
+        s.table = table;
+        // The states a linker has left the machine in: where no cluster starts at a consonant.
+        let cons = syms.iter().position(|x| x.incb == "Consonant" && x.gcb == "Other" && !x.pict);
+        s.armed = (0..states.len()).map(|st| cons.is_some_and(|c| m.next[st * n + c] >> 7 == 0)).collect();
+        s
+    }
+
+    /// The state of the machine at byte `to`, after a run of soft code points that began at `from` in
+    /// `entry`: from the last code point of the run that forgets, or from its start.
+    fn settle(&self, text: &str, from: usize, entry: usize, to: usize) -> usize {
+        let (m, n) = (&self.machine, self.machine.classes);
+        let back = text[from..to].char_indices().rev().find(|&(_, ch)| self.resets[self.class(ch)]).map_or(from, |(at, _)| from + at);
+        text[back..to].chars().fold(entry, |state, ch| usize::from(m.next[state * n + self.class(ch)] & 0x7F))
     }
 
     /// A bit at every byte of `text` where a cluster starts. A code point a step by the machine; but a
-    /// run of calm code points is told by its bytes, eight of them a step where all eight are calm, with
-    /// no code point made of them and no branch on one.
+    /// run of soft code points is told eight bytes a step, by the kernel's own sum: a cluster starts at
+    /// every code point that is no mark, and at no consonant that a linker reaches through marks, which
+    /// one addition says. No code point is made of the bytes and there is no branch on one.
     fn walked(&self, text: &str) -> Vec<u64> {
         const LOW: u64 = 0x0101_0101_0101_0101;
-        let c = self.calm.get_or_init(|| self.calm());
+        // A bit of every byte brought together, as the squares of a file are by a multiplication.
+        let gather = |x: u64| (x & LOW).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        let c = self.soft.get_or_init(|| self.soft());
         let (bytes, m) = (text.as_bytes(), &self.machine);
-        let bit = |set: &[u64; 1024], i: usize| set[i / 64] >> (i % 64) & 1 == 1;
         let mut bits = vec![0u64; text.len().div_ceil(64) + 1];
         // The word of the bitmap being written, kept out of the array until it is full.
         let (mut acc, mut at) = (0u64, 0usize);
@@ -163,73 +200,56 @@ impl Segmenter {
             }};
         }
         let (mut state, mut i) = (0, 0);
-        let (mut wait, mut tries) = (0usize, 0u32);
         let (mut rest, mut short) = (0usize, 0usize);
         while i < bytes.len() {
             let ch = text[i..].chars().next().unwrap();
-            let to = m.next[state * m.classes + self.class(ch)];
+            let class = self.class(ch);
+            let to = m.next[state * m.classes + class];
             mark!(i, u64::from(to >> 7));
             state = usize::from(to & 0x7F);
             i += ch.len_utf8();
             // A text whose runs are short is not asked for one at every code point: the machine alone for twice
             // as many code points after every short run, and for none after a long one.
             if rest > 0 { rest -= 1; continue; }
-            if ch as usize >= 0x10000 || c.points[ch as usize >> 6] >> (ch as usize & 63) & 1 == 0 { continue; }
-            // The run: every code point of it starts a cluster.
-            let from = i;
-            while i < bytes.len() {
-                if wait == 0 && i + 10 <= bytes.len() {
-                    let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-                    // No top bit, none under 0x20, none 0x7F: the tests of bytes in a word, as on a chessboard.
-                    let under = w.wrapping_sub(0x20 * LOW) & !w;
-                    let del = (w ^ 0x7F * LOW).wrapping_sub(LOW) & !(w ^ 0x7F * LOW);
-                    let mut calm = (w | under | del) & 0x80 * LOW == 0;
-                    let mut starts = 0xFF;
-                    if !calm {
-                        // The bytes that are not continuations, a bit a byte, brought together by a
-                        // multiplication as the squares of a file are.
-                        starts = (!(w >> 7 & !(w >> 6)) & LOW).wrapping_mul(0x0102_0408_1020_4080) >> 56;
-                        if w & w << 1 & w << 2 & 0x80 * LOW == 0 {
-                            // No lead of three bytes: by the bytes one by one, the lead says it all.
-                            calm = w.to_le_bytes().iter().fold(1, |ok, &x| ok & c.lead[x as usize]) == 1;
-                        }
-                        if !calm {
-                            // By a byte and the next: a code point of two bytes, the block of one of three.
-                            let two = |k: usize| if k < 7 { (w >> (8 * k)) as usize & 0xFFFF } else { (w >> 56) as usize | (bytes[i + 8] as usize) << 8 };
-                            let pairs = |k: usize| c.pairs[two(k) / 64] >> (two(k) % 64);
-                            calm = pairs(0) & pairs(1) & pairs(2) & pairs(3) & pairs(4) & pairs(5) & pairs(6) & pairs(7) & 1 == 1;
-                        }
-                    }
-                    if calm {
-                        mark!(i, starts);
-                        i += 8;
-                        tries = 0;
-                        continue;
-                    }
-                    // A text that words are not let through in is not asked every code point: twice as long a
-                    // wait after every word that was not.
-                    tries = (tries + 1).min(8);
-                    wait = 1usize << tries;
+            if c.kind[class] == 0 { continue; }
+            let (from, entry) = (i, state);
+            let mut armed = u64::from(c.armed[state]);
+            while i + 16 <= bytes.len() {
+                let b = &bytes[i..i + 16];
+                let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+                // No top bit, none under 0x20, none 0x7F: the tests of bytes in a word, as on a chessboard.
+                let under = w.wrapping_sub(0x20 * LOW) & !w;
+                let del = (w ^ 0x7F * LOW).wrapping_sub(LOW) & !(w ^ 0x7F * LOW);
+                if (w | under | del) & 0x80 * LOW == 0 {
+                    mark!(i, 0xFF);
+                    armed = 0;
+                    i += 8;
+                    continue;
                 }
-                wait = wait.saturating_sub(1);
-                // A word ends where it ends: on to the start of a code point.
-                while i < bytes.len() && bytes[i] & 0xC0 == 0x80 { i += 1; }
-                if i == bytes.len() { break; }
-                let b0 = bytes[i] as usize;
-                let (calm, len) = match b0 {
-                    0..0x80 => (c.lead[b0] == 1, 1),
-                    0x80..0xE0 => (bit(&c.pairs, b0 | (bytes[i + 1] as usize) << 8), 2),
-                    0xE0..0xF0 => (c.points[(b0 & 0xF) << 6 | bytes[i + 1] as usize & 0x3F] >> (bytes[i + 2] & 0x3F) & 1 == 1, 3),
-                    _ => (false, 4),
+                let kind = |k: usize| {
+                    // From the text and not from a copy of it: a word read across two writes of a copy waits for both.
+                    let x = u64::from_le_bytes(b[k..k + 8].try_into().unwrap());
+                    u64::from(c.table[((x | !MASK).wrapping_mul(c.magic[x as u8 as usize]) >> (64 - MB)) as usize]) << (8 * k)
                 };
-                if !calm { break; }
-                mark!(i, 1);
-                i += len;
+                let kinds = kind(0) | kind(1) | kind(2) | kind(3) | kind(4) | kind(5) | kind(6) | kind(7);
+                if kinds & LOW != LOW { break; }
+                // The kernel's sum with the bytes left where they are: a byte that lets a linker through is all
+                // ones, so one more runs through the whole of it and into the next byte. What a vector keeps
+                // apart a word carries across, and one multiplication at the end brings the answer together.
+                let first = !(w >> 7 & !(w >> 6)) & LOW;
+                let lnk = kinds >> 2 & LOW;
+                let pass = (!first | kinds >> 2 | kinds >> 3) & LOW;
+                let (sum, d1) = lnk.overflowing_add(pass * 0xFF);
+                let (sum, d2) = sum.overflowing_add(armed);
+                armed = u64::from(d1 | d2);
+                mark!(i, gather(first & !(kinds >> 1) & !(sum & !pass & kinds >> 4)));
+                i += 8;
             }
-            // Where the machine is after the run: where the last code point of it leaves any state.
+            // A word ends where it ends: on to the start of a code point.
+            while i < bytes.len() && bytes[i] & 0xC0 == 0x80 { i += 1; }
             short = if i - from < 16 { (2 * short + 1).min(255) } else { 0 };
             rest = short;
-            if i > from { state = usize::from(m.next[self.class(text[..i].chars().next_back().unwrap())] & 0x7F); }
+            if i > from { state = self.settle(text, from, entry, i); }
         }
         bits[at] |= acc;
         bits.truncate(text.len().div_ceil(64));
@@ -385,13 +405,138 @@ impl Segmenter {
     }
 }
 
-/// The calm code points of the BMP, a bit each, 64 a block; the bytes that are calm whatever follows them;
-/// and the pairs of a byte and the next that are calm whatever follows those.
-struct Calm {
-    points: Box<[u64; 1024]>,
-    lead: [u8; 256],
-    pairs: Box<[u64; 1024]>,
+/// The kinds of a code point, a bit each: soft at all; a mark that sticks; a linker; a mark that a linker
+/// goes on through; a consonant that a linker joins.
+const OK: u8 = 1;
+const STICK: u8 = 2;
+const LNK: u8 = 4;
+const IEXT: u8 = 8;
+const CONS: u8 = 16;
+
+/// The bits of three bytes that a kind hangs on, and the bits of the index of the table of kinds.
+const MASK: u64 = 0x3F_3FFF;
+const MB: u32 = 15;
+
+/// A slot no code point has, and a code point that is no text.
+const EMPTY: u8 = 0xFF;
+const ANY: u8 = 0xFE;
+
+/// The numbers of the leads, as `search` found them for the tables of now.
+#[rustfmt::skip]
+const MAGIC: [u64; 256] = [
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x4700000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0200000000000001, 0x8002000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x1301000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x1d01000000000000, 0x1402000000000000,
+    0x1001000000000001, 0xae02000000000000, 0x0000000000000000, 0xcc02000000000000, 0x0c01000000000001, 0x5202000000000000, 0x2e09000000000000, 0x5a04000000000001,
+    0x0001000400000000, 0x0001000400000000, 0x7c01000400000000, 0xa001000400000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x2c01000400000000, 0x0000000000000000, 0x0000000000000000, 0x7001000400000000, 0x0000000000000000, 0x6001000400000000,
+    0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001,
+    0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001, 0x0000000000000001,
+];
+
+/// The table of kinds that the numbers `magic` make of the code points of every lead, if no two of another kind
+/// meet in a slot.
+fn place(leads: &[Vec<(u64, u8)>], magic: &[u64; 256]) -> Option<Box<[u8; 1 << MB]>> {
+    let mut table = vec![EMPTY; 1 << MB];
+    for (v, &m) in leads.iter().zip(magic) {
+        for &(t, k) in v {
+            let slot = &mut table[(t.wrapping_mul(m) >> (64 - MB)) as usize];
+            if *slot != EMPTY && *slot != k { return None; }
+            *slot = k;
+        }
+    }
+    for k in &mut table { if *k == EMPTY { *k = 0; } }
+    Some(table.into_boxed_slice().try_into().unwrap())
+}
+
+/// A number for every lead. For a lead of three bytes the numbers are made, not looked for: 2^34 brings the low
+/// bits of the third byte to the index above its lowest bit and 2^48 those of the second above them, and the
+/// lowest bit of the third byte falls off the top; the lowest bit of the index is then the lead's own, from its two
+/// low bits, so a lead takes every other slot of 8192 and two leads lie in one another. The top seven bits of a
+/// number multiply only the low seven of the lead: they move all the code points of a lead by the same number of
+/// slots, as the offset of a fancy magic does. For the other leads a number is looked for among those of two bits
+/// and a move. Of the numbers that fit what the table has, the one that takes fewest new slots; the leads of three
+/// bytes first, the rest after, in the room they leave.
+fn search(leads: &[Vec<(u64, u8)>]) -> Box<[u64; 256]> {
+    let mut cands = vec![0u64];
+    for k in 0..128u64 { for a in 0..57 { cands.push(1 << a | k << 57); } }
+    for k in 0..128u64 { for a in 0..57 { for b in a + 1..57 { cands.push(1 << a | 1 << b | k << 57); } } }
+    let made: Vec<u64> = (0..128u64).map(|k| (1u64 << 34 | 1u64 << 48).wrapping_add(k << 57)).collect();
+    let mut table = vec![EMPTY; 1 << MB];
+    let (mut stamp, mut scratch, mut round) = (vec![0u32; 1 << MB], vec![0u8; 1 << MB], 0u32);
+    let kinds = |v: &[(u64, u8)]| { let mut k: Vec<u8> = v.iter().map(|x| x.1).collect(); k.sort(); k.dedup(); k.len() };
+    let mut order: Vec<usize> = (0..256).collect();
+    order.sort_by_key(|&l| std::cmp::Reverse(((0xE0..0xF0).contains(&l) && kinds(&leads[l]) > 1, kinds(&leads[l]), leads[l].len())));
+    let mut magic = Box::new([0u64; 256]);
+    for l in order {
+        let v = &leads[l];
+        let (mut best, mut fewest) = (None, usize::MAX);
+        let three = (0xE0..0xF0).contains(&l) && kinds(v) > 1;
+        for &m in if three { &made } else { &cands } {
+            round += 1;
+            let (mut new, mut ok) = (0, true);
+            for &(t, k) in v {
+                let i = (t.wrapping_mul(m) >> (64 - MB)) as usize;
+                let cur = if stamp[i] == round { scratch[i] } else { table[i] };
+                if cur == EMPTY { new += 1; } else if cur != k { ok = false; break; }
+                if new >= fewest { ok = false; break; }
+                stamp[i] = round;
+                scratch[i] = k;
+            }
+            if ok { (best, fewest) = (Some(m), new); if new == 0 { break; } }
+        }
+        let m = best.unwrap_or_else(|| panic!("no number for the lead {l:#x} in a table of {} slots", 1 << MB));
+        for &(t, k) in v { table[(t.wrapping_mul(m) >> (64 - MB)) as usize] = k; }
+        magic[l] = m;
+    }
+    magic
+}
+
+/// The kinds by class; by bytes, a number for every lead and the table of kinds that the numbers index; and
+/// the states of the machine that a linker has left.
+struct Soft {
+    kind: Vec<u8>,
+    magic: Box<[u64; 256]>,
+    table: Box<[u8; 1 << MB]>,
+    armed: Vec<bool>,
 }
 
 /// A text and where its clusters start.
 pub type Clusters<'a> = Pieces<'a>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers in the source fit the tables: else every segmenter that goes without the kernel looks for them
+    /// again, a second each.
+    #[test]
+    fn the_magic_numbers_fit_the_tables() {
+        let s = Segmenter::portable(crate::classify::load());
+        assert!(s.soft().magic[..] == MAGIC[..], "the tables have moved under the numbers: put in MAGIC what `ZWJ_MAGIC=1` prints");
+    }
+}
