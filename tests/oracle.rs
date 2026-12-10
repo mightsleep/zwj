@@ -272,6 +272,28 @@ fn a_mark_after_a_control_starts_a_cluster() {
     }
 }
 
+/// Prepend takes the boundary after it away, but before a control; of two
+/// bytes and of four, one and several, before every kind of code point, at
+/// every offset in a chunk and across its end. And the kernel takes every
+/// chunk itself.
+#[test]
+fn prepend_takes_the_boundary_after_it() {
+    let Some(k) = kernel() else { return };
+    for pre in ["\u{600}", "\u{110BD}", "\u{600}\u{605}", "\u{11A3A}\u{6DD}\u{110CD}", "\u{D4E}"] {
+        for after in ["a", "\n", "\r\n", "\u{7F}", "\u{85}", "\u{200B}", "\u{E0001}", "\u{301}", "\u{200D}", "é", "中", "क\u{94D}क", "한", "👩\u{200D}🚀", "🇨🇿", "\u{600}", "\u{1F3FD}"] {
+            for pad in 0..70 {
+                for fill in ["x", "я", "中"] {
+                    let text = format!("{}{pre}{after}{}", fill.repeat(58 + pad), "y".repeat(200));
+                    assert_eq!(direct_starts(&k, &text), machine_starts(&k.p, &text), "{pre:?} {after:?} after {} of {fill}", 58 + pad);
+                    let (mut b, mut stretches) = (bufs(&text), 0);
+                    unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, &text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut stretches) };
+                    assert_eq!(stretches, 0, "{pre:?} {after:?} after {} of {fill}: left to the passes", 58 + pad);
+                }
+            }
+        }
+    }
+}
+
 /// Long stretches the kernel takes, of every UTF-8 length and with the line
 /// ends in them, and between them short ones of anything: every way into a
 /// stretch and out of it, at every byte of a chunk.
