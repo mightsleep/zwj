@@ -5,8 +5,8 @@ clusters), found at the speed of memory in every script, not only in
 ASCII. Named after the code point that makes the question hard.
 
 This is a prototype, not a library yet. It needs AVX-512 (VBMI and
-BITALG) and BMI2, and reads its tables from a file at run time. What it
-has is the method, an oracle, numbers, and the first of an API.
+BITALG) and BMI2. What it has is the method, an oracle, numbers, and
+the first of an API.
 
 ## The method
 
@@ -125,7 +125,7 @@ lines the same way.
 
 ```sh
 ./fetch-ucd.sh                      # UCD files into ucd/, not kept in the tree
-cargo run --release --bin zwj -- tables   # ucd/tables.bin, which the segmenter reads
+cargo run --release --bin zwj -- tables   # src/tables.bin, which the library is built with
 cargo run --release --bin zwj             # the machine, minimised, in the monoid analyser's format
 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin pipeline -- corpus/*.txt
 LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin pipeline -- corpus/*.txt
@@ -136,9 +136,8 @@ need `ucd/`, and read `corpus/` if it is there.
 
 ## What is missing
 
-What makes a prototype a crate: tables built at compile time, a path
-for machines without AVX-512, streaming with the state carried between
-calls, and the kernel written on
+What makes a prototype a crate: a path for machines without AVX-512,
+streaming with the state carried between calls, and the kernel written on
 [hakmem](https://github.com/mightsleep/hakmem) rather than on raw
 intrinsics. Word, sentence and line breaks are the same kind of machine
 and are not planned yet.

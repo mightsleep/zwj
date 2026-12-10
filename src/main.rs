@@ -243,10 +243,10 @@ fn formula_check() {
     println!("random strings: {ok} ok, {bad} bad");
 }
 
-/// Writes ucd/tables.bin for the classifier.
+/// Writes src/tables.bin for the classifier, which the library is built with.
 fn tables() {
     let out = table_bytes(&props());
     let t = zwj::classify::Tables::from_bytes(&out);
-    fs::write("ucd/tables.bin", &out).unwrap();
+    fs::write("src/tables.bin", &out).unwrap();
     eprintln!("{} classes, {} distinct rows, {} of 1024 BMP blocks all Other", t.names.len(), t.rows.len(), t.bitmap.iter().map(|b| b.count_ones()).sum::<u32>());
 }

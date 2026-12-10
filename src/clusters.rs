@@ -318,7 +318,7 @@ impl Segmenter {
         r
     }
 
-    /// With the tables read from `ucd/tables.bin`, as the binaries read them.
+    /// With the tables the library is built with.
     pub fn load() -> Option<Segmenter> {
         Segmenter::new(crate::classify::load())
     }

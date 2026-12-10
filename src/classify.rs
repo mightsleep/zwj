@@ -1,10 +1,13 @@
-//! The class of every code point, as `ucd/tables.bin` holds it: the classes by name, and a row of
+//! The class of every code point, as `tables.bin` holds it: the classes by name, and a row of
 //! class ids a block of 64 code points.
-use std::fs;
 
 pub struct Tables { pub block_row: Vec<u8>, pub rows: Vec<[u8; 64]>, pub bitmap: [u8; 128], pub names: Vec<String> }
 
-pub fn load() -> Tables { Tables::from_bytes(&fs::read("ucd/tables.bin").expect("run `zwj tables` first")) }
+/// The tables as `zwj tables` wrote them from the files of the UCD, a part of the source: no file is read
+/// where the library runs.
+pub const BYTES: &[u8] = include_bytes!("tables.bin");
+
+pub fn load() -> Tables { Tables::from_bytes(BYTES) }
 
 impl Tables {
 /// From the layout `ucd::table_bytes` writes.

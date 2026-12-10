@@ -6,6 +6,12 @@ use zwj::classify::Tables;
 use zwj::ucd::{props, table_bytes};
 use zwj::{Clusters, Segmenter};
 
+/// The tables the library is built with are those of the UCD files here: `zwj tables` writes them.
+#[test]
+fn the_tables_in_the_source_are_the_tables_of_the_ucd() {
+    assert!(zwj::classify::BYTES == table_bytes(&props()), "the files of the UCD have moved under the tables: run `zwj tables`");
+}
+
 /// None, and a line on stderr, where the passes cannot run. Every text
 /// that has a middle is passed where it lies: the copy is the old way.
 fn segmenter() -> Option<Segmenter> {
