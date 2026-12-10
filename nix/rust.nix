@@ -24,8 +24,8 @@ in {
       # cargo-fuzz builds std with the sanitizer's flags.
       fenixPkgs.latest.rust-src
       fenixPkgs.latest.rust-analyzer
-      # `cargo check --target ...`: the way without the kernel type-checks
-      # on x86_64 and the kernel on aarch64. No linker: check only.
+      # `--target ...`: the way without the kernel is built on x86_64, and run there under qemu with the
+      # linker the dev shell brings; the kernel type-checks on aarch64.
       fenixPkgs.targets.aarch64-unknown-linux-gnu.latest.rust-std
       fenixPkgs.targets.x86_64-unknown-linux-gnu.latest.rust-std
     ];

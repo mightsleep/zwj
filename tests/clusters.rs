@@ -17,12 +17,12 @@ fn the_tables_in_the_source_are_the_tables_of_the_ucd() {
     assert_eq!(unicode_segmentation::UNICODE_VERSION, (major.into(), minor.into(), patch.into()));
 }
 
-/// None, and a line on stderr, where the passes cannot run. Every text
-/// that has a middle is passed where it lies: the copy is the old way.
-fn segmenter() -> Option<Segmenter> {
+/// The segmenter of the tests: with the kernel where it runs, and by the table where it does not, with a
+/// line on stderr to say so. Every text that has a middle is passed where it lies: the copy is the old way.
+fn segmenter() -> Segmenter {
     let s = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).copy_below(0).short_below(0);
-    if !s.kernel() { eprintln!("skipped: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); }
-    s.kernel().then_some(s)
+    if !s.kernel() { eprintln!("by the table: no AVX-512 VBMI, VBMI2, BITALG and BMI2 here"); }
+    s
 }
 
 fn check(c: &Clusters, text: &str) {
@@ -105,7 +105,7 @@ fn check(c: &Clusters, text: &str) {
 
 #[test]
 fn bitmap_answers_as_the_list_of_clusters() {
-    let Some(s) = segmenter() else { return };
+    let s = segmenter();
     let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "\r\n", "สวัสดี", "\u{301}", "1\u{FE0F}\u{20E3}", "中文", "ё", "🇩"];
     let mut seed = 7u64;
     let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
@@ -123,7 +123,7 @@ fn bitmap_answers_as_the_list_of_clusters() {
 /// word, takes the second way.
 #[test]
 fn a_cluster_longer_than_the_bitmap_is_searched_is_found() {
-    let Some(s) = segmenter() else { return };
+    let s = segmenter();
     for marks in [90, 127, 128, 129, 160, 1000] {
         for pad in [0, 1, 31, 62, 63, 64, 65] {
             let text = format!("{}e{}zz{}🇨🇿.", "x".repeat(pad), "\u{301}".repeat(marks), "\u{301}".repeat(marks));
@@ -136,7 +136,7 @@ fn a_cluster_longer_than_the_bitmap_is_searched_is_found() {
 #[test]
 fn the_rules_as_a_table_answer_as_the_kernel() {
     let slow = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).portable().short_below(0);
-    let fast = segmenter();
+    let fast = Some(segmenter()).filter(|s| s.kernel());
     // And the short way of each, which a text of a few hundred bytes goes where it is not told otherwise:
     // with the kernel, what its filter stops goes by the table or through the kernel by its length, and here
     // every such text goes each of the two as well.
@@ -183,7 +183,7 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
 
 #[test]
 fn corpus_answers_as_the_list_of_clusters() {
-    let Some(s) = segmenter() else { return };
+    let s = segmenter();
     for f in std::fs::read_dir("corpus").into_iter().flatten().map(|e| e.unwrap().path()) {
         let text = std::fs::read_to_string(&f).unwrap();
         let text = &text[..text.floor_char_boundary(40_000)];
@@ -226,7 +226,7 @@ fn lines_start_after_their_ends() {
 /// remember through, at ranges of every kind.
 #[test]
 fn a_part_has_the_clusters_of_the_whole() {
-    let Some(s) = segmenter() else { return };
+    let s = segmenter();
     let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "क\u{94D}\u{200D}\u{93C}ष", "한", "ᄀ", "\r\n", "\r", "สวัสดี", "\u{301}", "\u{200D}", "1\u{FE0F}\u{20E3}", "中文", "🇩", "\u{600}", "❤\u{FE0F}", "🧑\u{200D}"];
     let mut seed = 11u64;
     let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n) as usize };
@@ -265,7 +265,7 @@ fn a_part_has_the_clusters_of_the_whole() {
 /// ones of `unicode-segmentation`.
 #[test]
 fn a_text_passed_where_it_lies_has_its_clusters() {
-    let Some(s) = segmenter() else { return };
+    let s = segmenter();
     let ends = ["", "a", "ab", "abc", "abcd", "abcde", "\r", "\r\n", "\u{301}", "🇨", "🇨🇿", "🇨🇿🇩", "👩", "👩\u{200D}", "👩\u{301}\u{200D}", "\u{200D}", "क\u{94D}", "क\u{94D}\u{200D}", "\u{600}", "ᄀ", "가", "🚀", "é"];
     let middles = ["word ", "🇨", "\u{301}", "🚀\u{200D}", "क\u{94D}", "한", "中", "a\u{301}🇨🇿"];
     let mut n = 0;
@@ -291,7 +291,7 @@ fn a_text_passed_where_it_lies_has_its_clusters() {
 /// time, and the others work in their own.
 #[test]
 fn threads_share_a_segmenter() {
-    let Some(s) = segmenter() else { return };
+    let s = segmenter();
     let texts: Vec<String> = ["word e\u{301} ", "👩🏽\u{200D}🚀🇨🇿", "क\u{94D}ष 한 ", "中文 สวัสดี "].iter().enumerate().map(|(i, p)| p.repeat(900 + 700 * i)).collect();
     std::thread::scope(|scope| {
         for text in &texts {

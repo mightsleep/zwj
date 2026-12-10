@@ -6,12 +6,18 @@
 //! text before: up to twice what it does on one it has not. So next to
 //! each there is a line for a new text, the pieces of the corpus in an
 //! order they were never in, 16 MiB of it. That one is the number to quote.
+#[cfg(target_arch = "x86_64")]
 use std::time::Instant;
+#[cfg(target_arch = "x86_64")]
 use std::{env, fs, hint::black_box};
+#[cfg(target_arch = "x86_64")]
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(target_arch = "x86_64")]
 use zwj::kernel::Tables;
+#[cfg(target_arch = "x86_64")]
 use zwj::pipeline::*;
 
+#[cfg(target_arch = "x86_64")]
 fn bench(reps: usize, mut f: impl FnMut() -> usize) -> (f64, usize) {
     let mut r = 0;
     let t0 = Instant::now();
@@ -21,6 +27,7 @@ fn bench(reps: usize, mut f: impl FnMut() -> usize) -> (f64, usize) {
 
 /// A text of the corpus's kind that no predictor has seen: its lines, the
 /// long ones cut, in a new order for every copy, to 16 MiB.
+#[cfg(target_arch = "x86_64")]
 fn new_text(text: &str) -> String {
     let mut pieces = Vec::new();
     for line in text.split_inclusive('\n') {
@@ -37,10 +44,12 @@ fn new_text(text: &str) -> String {
 }
 
 /// The best of five runs, in GB/s.
+#[cfg(target_arch = "x86_64")]
 fn best(len: usize, mut f: impl FnMut()) -> f64 {
     (0..5).map(|_| { let t0 = Instant::now(); f(); len as f64 / 1e9 / t0.elapsed().as_secs_f64() }).fold(0.0, f64::max)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn main() {
     let k = Tables::from_classes(&zwj::classify::load());
     let libs = std::env::var_os("LIBS").is_some();
@@ -53,6 +62,7 @@ fn main() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn time(k: &Tables, name: &str, text: &str) {
     let len = text.len();
     let mut b = bufs(text);
@@ -72,6 +82,7 @@ fn time(k: &Tables, name: &str, text: &str) {
 }
 
 /// Every Rust segmenter at hand: GB/s and cluster counts.
+#[cfg(target_arch = "x86_64")]
 fn compare(k: &Tables, name: &str, text: &str) {
     use bstr::ByteSlice;
     let icu = icu_segmenter::GraphemeClusterSegmenter::new();
@@ -92,4 +103,10 @@ fn compare(k: &Tables, name: &str, text: &str) {
     let diff: Vec<String> = res.iter().zip(names).filter(|((_, n), _)| *n != res[0].1).map(|((_, n), nm)| format!("{nm} {n}")).collect();
     let rest: Vec<String> = res[1..].iter().map(|(g, _)| format!("{g:>6.2}")).collect();
     println!("{name:>6} | {:>6.2} | {} | {} (zwj {})", res[0].0, rest.join(" "), diff.join(", "), res[0].1);
+}
+
+/// The kernel is of x86_64, and there is nothing here to time without it.
+#[cfg(not(target_arch = "x86_64"))]
+fn main() {
+    eprintln!("the kernel this times is of x86_64");
 }

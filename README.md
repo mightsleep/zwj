@@ -238,13 +238,14 @@ the tables are of.
 ## Running it
 
 ```sh
-nix develop                         # the toolchain, cargo-nextest and cargo-fuzz
+nix develop                         # the toolchain, cargo-nextest, cargo-fuzz, and on x86-64 a cross linker and qemu
 ./fetch-ucd.sh                      # UCD files into ucd/, not kept in the tree
 cargo run --release --example tables      # src/tables.bin, which the library is built with
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
 LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
 cargo fuzz run clusters           # any bytes, every way the library has against unicode-segmentation
 cargo fuzz run pieces             # every question of the pieces, lines and clusters of a part
+cargo nextest run --target aarch64-unknown-linux-gnu   # the tests of the other architecture, under qemu
 ```
 
 `corpus/` is not in the tree either: any UTF-8 text will do. The tests
@@ -255,7 +256,7 @@ need `ucd/`, and read `corpus/` if it is there.
 A release: the crate depends on a [hakmem](https://github.com/mightsleep/hakmem)
 that is not out yet. Streaming with the state carried between calls. A
 kernel for NEON and for AVX2: other machines go by the table. The
-kernel written on hakmem rather than on raw intrinsics. On a machine
-other than x86-64 the code is type-checked and has not been run. Word,
+kernel written on hakmem rather than on raw intrinsics. On aarch64
+the tests pass under qemu, and nothing has been timed there. Word,
 sentence and line breaks are the same kind of machine and are not
 planned yet.
