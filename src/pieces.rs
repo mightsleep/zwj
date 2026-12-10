@@ -11,7 +11,9 @@
 //! where the bits are.
 
 use core::ops::Range;
+use hakmem::Words;
 use hakmem::rank9::Rank9;
+use std::sync::OnceLock;
 
 /// How many words of the bitmap a question about a neighbour looks at before it asks the directory.
 const NEAR: usize = 4;
@@ -24,7 +26,8 @@ const NEAR: usize = 4;
 /// again. How many pieces there are is a count of bits, where the fifth starts is a select, which one a
 /// byte is in is a rank, and the start at or before a byte is the two together. Beside the bitmap, which
 /// is an eighth of the text, there is a directory a third its size, and no question has a loop that
-/// depends on where the bits are.
+/// depends on where the bits are. The directory is made by the first question that needs it: how many
+/// pieces there are, the pieces in order and a neighbour near at hand are told by the bitmap alone.
 ///
 /// ```
 /// let clusters = zwj::clusters("e\u{301}🇨🇿!");
@@ -36,8 +39,11 @@ const NEAR: usize = 4;
 pub struct Pieces<'a> {
     text: &'a str,
     bits: Vec<u64>,
-    counts: Vec<u64>,
-    select: Vec<u64>,
+    /// How many pieces: the bits, counted once.
+    len: usize,
+    /// The directory of rank and select, made when a question first needs it: counting, iterating and a
+    /// neighbour near at hand do not.
+    dir: OnceLock<(Vec<u64>, Vec<u64>)>,
 }
 
 impl<'a> Pieces<'a> {
@@ -45,13 +51,17 @@ impl<'a> Pieces<'a> {
     /// other byte where a piece starts, and none past the end.
     pub fn from_bits(text: &'a str, bits: Vec<u64>) -> Pieces<'a> {
         debug_assert!(bits.len() == text.len().div_ceil(64) && bits.first().is_none_or(|w| w & 1 == 1));
-        let (mut counts, mut select) = (vec![0; Rank9::counts_len(bits.len())], vec![0; Rank9::select_len(bits.len())]);
-        Rank9::build(&bits, &mut counts, &mut select);
-        Pieces { text, bits, counts, select }
+        let len = bits.count_ones();
+        Pieces { text, bits, len, dir: OnceLock::new() }
     }
 
     fn dir(&self) -> Rank9<'_> {
-        Rank9::from_parts(&self.bits, &self.counts, &self.select)
+        let (counts, select) = self.dir.get_or_init(|| {
+            let (mut counts, mut select) = (vec![0; Rank9::counts_len(self.bits.len())], vec![0; Rank9::select_len(self.bits.len())]);
+            Rank9::build(&self.bits, &mut counts, &mut select);
+            (counts, select)
+        });
+        Rank9::from_parts(&self.bits, counts, select)
     }
 
     /// The text the pieces are of.
@@ -66,7 +76,7 @@ impl<'a> Pieces<'a> {
 
     /// How many pieces the text has.
     pub fn len(&self) -> usize {
-        self.dir().count_ones()
+        self.len
     }
 
     /// Whether the text is empty: one that is not has a piece.

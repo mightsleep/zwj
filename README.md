@@ -105,21 +105,21 @@ machine has, through hakmem, up to the first byte that is not ASCII.
 Every byte of such a run starts a cluster unless it is a CR or follows
 one, so one compare a block is all that is asked.
 
-GB/s on the same machine and texts as below, through `clusters`, which
-makes the directory for rank and select as well, and with the vectors
-held to AVX2, as on a machine the kernel cannot run on:
+GB/s on the same machine and texts as below, for `clusters` and a count
+of them, with the vectors held to AVX2, as on a machine the kernel
+cannot run on:
 
 | text | without the kernel | unicode-segmentation |
 |---|---|---|
-| English | 18.6 | 1.06 |
+| English | 25.5 | 1.06 |
 | Chinese | 2.3 | 0.51 |
-| emoji test | 3.4 | 0.73 |
-| Thai | 2.2 | 0.37 |
-| Arabic | 1.9 | 0.36 |
+| emoji test | 3.5 | 0.73 |
+| Thai | 2.3 | 0.37 |
+| Arabic | 2.0 | 0.36 |
 | Tamil | 1.9 | 0.28 |
 | Russian | 1.6 | 0.31 |
 | Hindi | 1.6 | 0.20 |
-| Japanese | 1.4 | 0.29 |
+| Japanese | 1.5 | 0.29 |
 | Korean | 1.3 | 0.17 |
 
 ## The oracle
@@ -203,7 +203,8 @@ assert!(zwj::utf8::valid("🇨🇿".as_bytes()));
 `Pieces` is a text cut by a bitmap, with rank and select over it:
 counting, the nth piece, the piece at a byte, the boundary before or
 after one, a prefix of so many pieces, iteration from either end. None
-of these reads the text again. `zwj::clusters` keeps one segmenter for
+of these reads the text again, and the directory is made by the first
+of them that needs it: counting and iterating do not. `zwj::clusters` keeps one segmenter for
 all its calls; `Segmenter::new` makes one to keep yourself, and its
 `clusters_in` gives the clusters of a range of a text without passing
 the rest. `zwj::lines` cuts a text into lines the same way, and
