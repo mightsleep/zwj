@@ -58,6 +58,45 @@ fn bitmap_answers_as_the_list_of_clusters() {
     for text in ["", "a", "\u{301}", "🇨🇿🇩", &"x".repeat(1024), &"\u{301}".repeat(700), &"🇨".repeat(300)] { check(&s.clusters(text), text); }
 }
 
+/// A neighbour is looked for in the bitmap first, a few words of it, and the directory is asked
+/// after that. A cluster longer than those words, with text on both sides and at every place in a
+/// word, takes the second way.
+#[test]
+fn a_cluster_longer_than_the_bitmap_is_searched_is_found() {
+    let Some(s) = segmenter() else { return };
+    for marks in [90, 127, 128, 129, 160, 1000] {
+        for pad in [0, 1, 31, 62, 63, 64, 65] {
+            let text = format!("{}e{}zz{}🇨🇿.", "x".repeat(pad), "\u{301}".repeat(marks), "\u{301}".repeat(marks));
+            check(&s.clusters(&text), &text);
+        }
+    }
+}
+
+/// The way of a machine without the kernel: the same texts, and where the kernel runs, its bitmap bit for bit.
+#[test]
+fn the_rules_as_a_table_answer_as_the_kernel() {
+    let slow = Segmenter::portable(Tables::from_bytes(&table_bytes(&props())));
+    let fast = segmenter();
+    let parts = ["word ", "e\u{301}", "🇨🇿", "👩🏽\u{200D}🚀", "क\u{94D}ष", "한", "\r\n", "สวัสดี", "\u{301}", "1\u{FE0F}\u{20E3}", "中文", "ё", "🇩", "\u{600}a", "ᄀ각"];
+    let mut seed = 11u64;
+    let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+    let mut texts: Vec<String> = ["", "a", "\u{301}", "🇨🇿🇩"].map(String::from).to_vec();
+    for len in [1, 5, 63, 64, 65, 300, 513, 2000, 9000] {
+        let mut text = String::new();
+        while text.len() < len { text.push_str(parts[rnd(parts.len() as u64) as usize]); }
+        texts.push(text);
+    }
+    for f in std::fs::read_dir("corpus").unwrap() { texts.push(std::fs::read_to_string(f.unwrap().path()).unwrap()); }
+    for text in &texts {
+        let c = slow.clusters(text);
+        if text.len() < 20_000 { check(&c, text); } else { assert!(c.iter().eq(text.graphemes(true))); }
+        if let Some(fast) = &fast { assert_eq!(c.bits(), fast.clusters(text).bits()); }
+        let (from, to) = (text.len() / 3, text.len() / 2);
+        let (at, part) = slow.clusters_in(text, text.floor_char_boundary(from)..text.floor_char_boundary(to));
+        assert!(part.offsets().map(|o| at + o).all(|o| c.is_boundary(o)));
+    }
+}
+
 #[test]
 fn corpus_answers_as_the_list_of_clusters() {
     let Some(s) = segmenter() else { return };
