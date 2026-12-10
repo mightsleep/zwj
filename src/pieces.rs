@@ -19,6 +19,20 @@ const NEAR: usize = 4;
 /// A text cut into pieces, and a bit at the byte where each starts: the
 /// first at byte 0. Offsets are bytes of the text, indices count pieces
 /// from 0.
+///
+/// What is asked of a text in clusters or in lines is asked of the bitmap, and nothing here reads the text
+/// again. How many pieces there are is a count of bits, where the fifth starts is a select, which one a
+/// byte is in is a rank, and the start at or before a byte is the two together. Beside the bitmap, which
+/// is an eighth of the text, there is a directory a third its size, and no question has a loop that
+/// depends on where the bits are.
+///
+/// ```
+/// let clusters = zwj::clusters("e\u{301}🇨🇿!");
+/// assert_eq!((clusters.index(4), clusters.offset(1)), (1, Some(3)));
+/// assert_eq!((clusters.floor(5), clusters.ceil(5)), (3, 11));
+/// assert_eq!((clusters.prev(3), clusters.next(3)), (Some(0), Some(11)));
+/// assert_eq!(clusters.slice(1..3), "🇨🇿!");
+/// ```
 pub struct Pieces<'a> {
     text: &'a str,
     bits: Vec<u64>,

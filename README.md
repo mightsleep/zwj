@@ -4,11 +4,20 @@ Where one character ends and the next begins (UAX #29 grapheme
 clusters), found at the speed of memory in every script, not only in
 ASCII. Named after the code point that makes the question hard.
 
-This is a prototype, not a library yet. It needs AVX-512 (VBMI and
-BITALG) and BMI2. What it has is the method, an oracle, numbers, and
-the first of an API.
+```rust
+let clusters = zwj::clusters("e\u{301}🇨🇿!");
+assert_eq!(clusters.len(), 3);
+assert_eq!(clusters.get(1), Some("🇨🇿"));
+```
+
+It runs on any machine and gives the same answers on each. With AVX-512
+(VBMI and BITALG) and BMI2 a kernel passes the text 64 bytes a step;
+without them the rules go as a table, eight bytes a step where the text
+lets them. Not released yet: see what is missing, at the end.
 
 ## The method
+
+What follows is the kernel.
 
 One pass over the bytes. No code point is decoded and no class is
 written down. The output is a bitmap over the bytes with a bit at every
@@ -51,6 +60,64 @@ What a chunk hands to the next is a few bits: an open conjunct, the
 parity of the flags, whether it ended in a control, a Prepend or a
 jamo.
 
+## Without the kernel
+
+On a machine the kernel cannot run on, the rules are a table: a state
+and a class give the next state and whether a cluster starts. A code
+point a step, which is what every segmenter does, and it is not what
+most of a text needs.
+
+**Soft code points.** Most code points are calm: after one the machine
+is in one state whatever came before, and a cluster starts at it. A
+mark sticks to what is before it. A consonant starts a cluster unless a
+linker reaches it. A run of these needs no machine, only the kind of
+each, and the machine is asked which classes that is true of: every
+pair of classes in every state, when the tables are made. A class the
+answer is wrong after is not soft. A control is such.
+
+**The kind of a code point from its bytes.** One read of a table, by a
+trick of chess programs. Eight bytes from the start of a code point are
+a word; the bits that do not tell its kind are set, the word is
+multiplied by a number that goes with the lead byte, and the top 16
+bits of the product are where the kind is. These are the black magic
+bitboards of Volker Annuss, with a lead byte for a square and the bytes
+after it for the pieces in the way. For the leads of three and four
+bytes the numbers are made and not searched for: two bits of the number
+bring the bytes after the lead together, and seven at the top move the
+lead's own block to its place in the table. The table is 64 KiB for all
+of Unicode.
+
+**Eight bytes a step.** The kinds of eight bytes are a word, a byte
+each. Where a cluster starts is the kernel's sum in that word: a byte
+that lets a linker through is all ones, so a carry started at a linker
+runs through the marks after it and into the consonant, across bytes
+and from one word to the next. One multiplication gathers a bit from
+every byte into the bitmap.
+
+**A word that stops.** A byte that is not soft stops the run. As the
+A/B bitboards of Bitfoot take a ray up to its first blocker, the word
+is taken up to the first such byte, by `x & -x` and one subtraction,
+and the machine goes on from there until the text is calm again.
+
+**ASCII.** Sixteen bytes a step with two tests of a word and one write
+to the bitmap.
+
+GB/s on the same machine and texts as below, through `clusters`, which
+makes the directory for rank and select as well:
+
+| text | without the kernel | unicode-segmentation |
+|---|---|---|
+| English | 5.2 | 1.06 |
+| Chinese | 2.0 | 0.51 |
+| emoji test | 2.0 | 0.73 |
+| Thai | 1.9 | 0.37 |
+| Arabic | 1.8 | 0.36 |
+| Tamil | 1.7 | 0.28 |
+| Russian | 1.5 | 0.31 |
+| Hindi | 1.5 | 0.20 |
+| Japanese | 1.4 | 0.29 |
+| Korean | 1.3 | 0.17 |
+
 ## The oracle
 
 The rules of UAX #29 written as a machine of 13 states are the
@@ -67,14 +134,22 @@ closed forms at all.
   Prepend, Hangul, joiners, linkers), kernel against machine.
 - Ten texts in ten scripts: the same clusters as `unicode-segmentation`
   on every one.
+- The table against the kernel, bit for bit, on the texts and on every
+  unit of text next to every hard one; and the numbers of the lookup
+  against the tables they were made for.
+- A fuzzer: any bytes, the kernel from a copy, the kernel where the
+  text lies and the way without it, each against
+  `unicode-segmentation`, and the UTF-8 pass against the standard
+  library.
 
 ```sh
 cargo nextest run
+cargo fuzz run clusters
 ```
 
 ## Numbers
 
-GB/s on one core of a Ryzen AI 5 340 (Zen 5), `target-cpu=native`,
+Of the kernel, as the bitmap alone. GB/s on one core of a Ryzen AI 5 340 (Zen 5), `target-cpu=native`,
 texts of 100 to 670 kB from Wikipedia and an emoji test file.
 
 A text passed over and over is a text the branch predictor knows by
@@ -112,17 +187,30 @@ let clusters = zwj::clusters("e\u{301}🇨🇿!");
 assert_eq!(clusters.len(), 3);
 assert_eq!(clusters.get(1), Some("🇨🇿"));
 assert_eq!(clusters.prefix(2), "e\u{301}🇨🇿");
+assert_eq!(clusters.next(0), Some(3));
+assert!(clusters.iter().rev().eq(["!", "🇨🇿", "e\u{301}"]));
+
+let lines = zwj::lines("one\r\ntwo\nthree");
+assert_eq!((lines.len(), lines.get(1)), (3, Some("two\n")));
+
+assert!(zwj::utf8::valid("🇨🇿".as_bytes()));
 ```
 
 `Pieces` is a text cut by a bitmap, with rank and select over it:
 counting, the nth piece, the piece at a byte, the boundary before or
-after one, truncation, iteration. `clusters_in` gives the clusters of a
-range of a text without passing the rest. `zwj::lines` cuts a text into
-lines the same way.
+after one, a prefix of so many pieces, iteration from either end. None
+of these reads the text again. `zwj::clusters` keeps one segmenter for
+all its calls; `Segmenter::new` makes one to keep yourself, and its
+`clusters_in` gives the clusters of a range of a text without passing
+the rest. `zwj::lines` cuts a text into lines the same way, and
+`zwj::utf8` says whether bytes are a text and how long it is in code
+points and in units of UTF-16. `zwj::UNICODE_VERSION` is the Unicode
+the tables are of.
 
 ## Running it
 
 ```sh
+nix develop                         # the toolchain, cargo-nextest and cargo-fuzz
 ./fetch-ucd.sh                      # UCD files into ucd/, not kept in the tree
 cargo run --release --example tables      # src/tables.bin, which the library is built with
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
@@ -135,8 +223,10 @@ need `ucd/`, and read `corpus/` if it is there.
 
 ## What is missing
 
-What makes a prototype a crate: a path for machines without AVX-512,
-streaming with the state carried between calls, and the kernel written on
-[hakmem](https://github.com/mightsleep/hakmem) rather than on raw
-intrinsics. Word, sentence and line breaks are the same kind of machine
-and are not planned yet.
+A release: the crate depends on a [hakmem](https://github.com/mightsleep/hakmem)
+that is not out yet. Streaming with the state carried between calls. A
+kernel for NEON and for AVX2: other machines go by the table. The
+kernel written on hakmem rather than on raw intrinsics. On a machine
+other than x86-64 the code is type-checked and has not been run. Word,
+sentence and line breaks are the same kind of machine and are not
+planned yet.

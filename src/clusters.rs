@@ -19,7 +19,19 @@ use core::ops::Range;
 use std::sync::Mutex;
 use hakmem::Words;
 
-/// The tables of the kernel, built once.
+/// What finds the clusters of a text: the tables, made once, and the way this machine goes by them.
+///
+/// The clusters of a part of a text need no pass over what is before it. What the rules remember, they
+/// remember through runs of marks, joiners and regional indicators: after any other code point they are
+/// where they would be at the start of a text. [`clusters_in`](Self::clusters_in) walks back to such a code
+/// point and starts there.
+///
+/// ```
+/// let segmenter = zwj::Segmenter::new();
+/// let text = "one e\u{301}🇨🇿 two";
+/// let (start, clusters) = segmenter.clusters_in(text, 5..7);
+/// assert_eq!((start, clusters.text()), (4, "e\u{301}"));
+/// ```
 pub struct Segmenter {
     t: Tables,
     #[cfg(target_arch = "x86_64")]

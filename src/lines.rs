@@ -11,6 +11,14 @@ use hakmem::isa::Isa;
 
 /// The lines of a text, each with its line end. A text that ends in a line
 /// end has no empty line after it.
+///
+/// A line ends after LF, after CR LF, and after a CR that no LF follows: the three line ends of the
+/// Language Server Protocol.
+///
+/// ```
+/// let lines = zwj::lines("one\rtwo\r\n\nfour");
+/// assert!(lines.iter().eq(["one\r", "two\r\n", "\n", "four"]));
+/// ```
 pub fn lines(text: &str) -> Lines<'_> {
     let mut bits = vec![0u64; text.len().div_ceil(64)];
     hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits));
