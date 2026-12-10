@@ -24,6 +24,7 @@ pub mod pieces;
 pub mod pipeline;
 pub mod rules;
 pub mod ucd;
+pub mod utf8;
 
 pub use clusters::{Clusters, Segmenter};
 pub use lines::{Lines, lines};
