@@ -50,7 +50,7 @@ impl<'a> Pieces<'a> {
     }
 
     /// How many pieces the text has.
-    pub fn count(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.dir().count_ones()
     }
 
@@ -115,7 +115,7 @@ impl<'a> Pieces<'a> {
     /// The byte where piece `k` starts; the length of the text for the
     /// one after the last, `None` further on.
     pub fn offset(&self, k: usize) -> Option<usize> {
-        self.dir().select(k).or_else(|| (k == self.count()).then_some(self.text.len()))
+        self.dir().select(k).or_else(|| (k == self.len()).then_some(self.text.len()))
     }
 
     /// Piece `k`.
@@ -131,7 +131,7 @@ impl<'a> Pieces<'a> {
     }
 
     /// The first `n` pieces, or the text where it has no more.
-    pub fn truncate(&self, n: usize) -> &'a str {
+    pub fn prefix(&self, n: usize) -> &'a str {
         self.slice(0..n)
     }
 
@@ -149,14 +149,84 @@ impl<'a> Pieces<'a> {
         })
     }
 
-    /// The pieces, in order.
-    pub fn iter(&self) -> impl Iterator<Item = &'a str> + '_ {
-        let text = self.text;
-        let mut from = 0;
-        self.offsets().chain([text.len()]).skip(1).map(move |to| {
-            let s = &text[from..to];
-            from = to;
-            s
-        })
+    /// The pieces, in order, from either end.
+    pub fn iter(&self) -> Iter<'_, 'a> {
+        let first = self.bits.first().map_or(0, |w| w & !1);
+        Iter { pieces: self, left: self.len(), from: 0, front: (0, first), to: self.text.len(), back: (self.bits.len().saturating_sub(1), self.bits.last().copied().unwrap_or(0)) }
     }
 }
+
+impl<'p, 'a> IntoIterator for &'p Pieces<'a> {
+    type Item = &'a str;
+    type IntoIter = Iter<'p, 'a>;
+
+    fn into_iter(self) -> Iter<'p, 'a> {
+        self.iter()
+    }
+}
+
+/// The pieces are what it is.
+impl core::fmt::Debug for Pieces<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self).finish()
+    }
+}
+
+/// The pieces of a text in order, from either end: [`Pieces::iter`]. How many are left is known, so each end
+/// looks for the next start in the bitmap and has no need to know where the other is.
+#[derive(Clone, Debug)]
+pub struct Iter<'p, 'a> {
+    pieces: &'p Pieces<'a>,
+    left: usize,
+    /// Where the next piece starts, and the word of the bitmap the start after it is looked for in, with
+    /// the bits of the starts up to here taken out.
+    from: usize,
+    front: (usize, u64),
+    /// Where the last piece ends, and the word its start is looked for in, with the bits of the starts from
+    /// here on taken out.
+    to: usize,
+    back: (usize, u64),
+}
+
+impl<'a> Iterator for Iter<'_, 'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.left == 0 { return None; }
+        self.left -= 1;
+        let from = self.from;
+        // The last piece left ends where the other end has come to: a start is there for the others.
+        self.from = if self.left == 0 { self.to } else {
+            let (mut w, mut x) = self.front;
+            while x == 0 { w += 1; x = self.pieces.bits[w]; }
+            self.front = (w, x & (x - 1));
+            64 * w + x.trailing_zeros() as usize
+        };
+        Some(&self.pieces.text[from..self.from])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+
+    fn count(self) -> usize {
+        self.left
+    }
+}
+
+impl<'a> DoubleEndedIterator for Iter<'_, 'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        if self.left == 0 { return None; }
+        self.left -= 1;
+        let to = self.to;
+        let (mut w, mut x) = self.back;
+        while x == 0 { w -= 1; x = self.pieces.bits[w]; }
+        let b = 63 - x.leading_zeros() as usize;
+        self.back = (w, x & !(1 << b));
+        self.to = 64 * w + b;
+        Some(&self.pieces.text[self.to..to])
+    }
+}
+
+impl ExactSizeIterator for Iter<'_, '_> {}
+impl core::iter::FusedIterator for Iter<'_, '_> {}

@@ -108,11 +108,10 @@ kinds of chunk apart, not the work in either.
 ## The API
 
 ```rust
-let segmenter = zwj::Segmenter::load().expect("AVX-512");
-let clusters = segmenter.clusters("e\u{301}🇨🇿!");
-assert_eq!(clusters.count(), 3);
+let clusters = zwj::clusters("e\u{301}🇨🇿!");
+assert_eq!(clusters.len(), 3);
 assert_eq!(clusters.get(1), Some("🇨🇿"));
-assert_eq!(clusters.truncate(2), "e\u{301}🇨🇿");
+assert_eq!(clusters.prefix(2), "e\u{301}🇨🇿");
 ```
 
 `Pieces` is a text cut by a bitmap, with rank and select over it:

@@ -6,12 +6,13 @@
 //!
 //! ```
 //! let clusters = zwj::clusters("e\u{301}🇨🇿!");
-//! assert_eq!(clusters.count(), 3);
+//! assert_eq!(clusters.len(), 3);
 //! assert_eq!(clusters.get(1), Some("🇨🇿"));
-//! assert_eq!(clusters.truncate(2), "e\u{301}🇨🇿");
+//! assert_eq!(clusters.prefix(2), "e\u{301}🇨🇿");
+//! assert_eq!(clusters.iter().next_back(), Some("!"));
 //!
 //! let lines = zwj::lines("one\r\ntwo\nthree");
-//! assert_eq!((lines.count(), lines.get(1)), (3, Some("two\n")));
+//! assert_eq!((lines.len(), lines.get(1)), (3, Some("two\n")));
 //! assert_eq!(lines.index(6), 1);
 //! ```
 
@@ -27,4 +28,4 @@ pub mod utf8;
 
 pub use clusters::{Clusters, Segmenter, clusters};
 pub use lines::{Lines, lines};
-pub use pieces::Pieces;
+pub use pieces::{Iter, Pieces};

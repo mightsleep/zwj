@@ -23,16 +23,29 @@ fn segmenter() -> Option<Segmenter> {
 fn check(c: &Clusters, text: &str) {
     let want: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
     let starts: Vec<usize> = want.iter().map(|w| w.0).chain([text.len()]).collect();
-    assert_eq!(c.count(), want.len());
+    assert_eq!((c.len(), c.iter().len()), (want.len(), want.len()));
     assert_eq!(c.is_empty(), text.is_empty());
     assert!(c.offsets().eq(want.iter().map(|w| w.0)));
     assert!(c.iter().eq(want.iter().map(|w| w.1)));
+    assert!(c.iter().rev().eq(want.iter().rev().map(|w| w.1)));
+    assert!(c.into_iter().count() == want.len() && format!("{c:?}") == format!("{:?}", want.iter().map(|w| w.1).collect::<Vec<_>>()));
+    // From both ends by turns, two from the front to one from the back: they meet and neither goes past.
+    let (mut it, mut front, mut back) = (c.iter(), Vec::new(), Vec::new());
+    loop {
+        let before = it.len();
+        front.extend(it.next());
+        front.extend(it.next());
+        back.extend(it.next_back());
+        if it.len() == before { break; }
+    }
+    assert_eq!((it.next(), it.next_back()), (None, None));
+    assert!(front.iter().chain(back.iter().rev()).eq(want.iter().map(|w| &w.1)));
     for (k, &(at, s)) in want.iter().enumerate() {
         assert_eq!((c.offset(k), c.get(k)), (Some(at), Some(s)), "cluster {k}");
-        assert_eq!(c.truncate(k), &text[..at]);
+        assert_eq!(c.prefix(k), &text[..at]);
     }
     assert_eq!((c.offset(want.len()), c.offset(want.len() + 1), c.get(want.len())), (Some(text.len()), None, None));
-    assert_eq!((c.truncate(want.len()), c.truncate(usize::MAX)), (text, text));
+    assert_eq!((c.prefix(want.len()), c.prefix(usize::MAX)), (text, text));
     // Every byte, a boundary or not, against a search of the list.
     for at in 0..=text.len() {
         let (below, above) = (starts.iter().rposition(|&s| s <= at).unwrap(), starts.iter().position(|&s| s >= at).unwrap());
@@ -137,7 +150,7 @@ fn lines_start_after_their_ends() {
         for _ in 0..rnd(40) { text.push_str(parts[rnd(parts.len() as u64) as usize]); }
         let lines = zwj::lines(&text);
         assert!(lines.offsets().eq(line_starts(&text)), "{text:?}");
-        assert_eq!(lines.count(), line_starts(&text).len());
+        assert_eq!(lines.len(), line_starts(&text).len());
         // With no CR that stands alone they are the lines of the standard library.
         if !text.replace("\r\n", "").contains('\r') {
             assert!(lines.iter().map(|l| l.strip_suffix('\n').map_or(l, |l| l.strip_suffix('\r').unwrap_or(l))).eq(text.lines()), "{text:?}");
