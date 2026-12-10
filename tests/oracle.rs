@@ -251,8 +251,9 @@ fn conjunct_through_a_chunk_of_joiners_stays_open() {
 }
 
 /// A mark after a control starts a cluster, after anything else it does not,
-/// at every offset in a chunk and across its end: the controls of ASCII the
-/// kernel sees in its chunk, the others send the chunk to the passes.
+/// at every offset in a chunk and across its end, and the kernel takes
+/// every chunk itself: the controls of ASCII it sees in the bytes, the
+/// others in their blocks.
 #[test]
 fn a_mark_after_a_control_starts_a_cluster() {
     let Some(k) = kernel() else { return };
@@ -262,6 +263,9 @@ fn a_mark_after_a_control_starts_a_cluster() {
                 for fill in ["x", "я", "中"] {
                     let text = format!("{}{before}{mark}{}", fill.repeat(60 + pad), "y".repeat(200));
                     assert_eq!(direct_starts(&k, &text), three_passes(&k, &text), "{before:?} {mark:?} after {} of {fill}", 60 + pad);
+                    let (mut b, mut stretches) = (bufs(&text), 0);
+                    unsafe { zwj::pipeline::direct(&k.t, &k.q, &k.k, &k.resets, &text, &mut b, &mut Stats::default(), &mut Cache::new(), &mut stretches) };
+                    assert_eq!(stretches, 0, "{before:?} {mark:?} after {} of {fill}: left to the passes", 60 + pad);
                 }
             }
         }
@@ -413,8 +417,8 @@ fn kernel_takes_emoji() {
         }
         chunks += n;
     }
-    // What it leaves is the chunks with the one control among the sequences, and the chunks after those.
-    assert!(10 * taken > 8 * chunks, "{taken} of {chunks}");
+    // Every chunk but the first and the last of a text, which are not asked.
+    assert_eq!(taken + 2 * 600, chunks);
     // A joiner that ends a word of chunks, and a conjunct open into a chunk with an emoji in it.
     for a in 0..3 {
         let text = format!("{}👩\u{200D}🚀{}", "x".repeat(64 * 64 + a - 7), " word".repeat(40));

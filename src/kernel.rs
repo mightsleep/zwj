@@ -13,15 +13,16 @@
 //! a chunk with no code point in its interval has its boundaries at the
 //! starts of its code points. Exact for every script, with no state.
 //!
-//! A chunk with a jamo, Prepend or a control that is not ASCII is left to
-//! another pass: the kernel says so, a bit a chunk.
+//! A chunk with a jamo or Prepend is left to another pass: the kernel says
+//! so, a bit a chunk.
 use core::arch::x86_64::*;
 use std::collections::BTreeMap;
 
 use crate::ucd::Sym;
 
-// A bit of a code point's byte a row: stick, the gate, linker, consonant, a conjunct's mark, regional indicator.
-const STICK: u8 = 1; const GATE: u8 = 2; const LNK: u8 = 4; const CONS: u8 = 8; const IEXT: u8 = 16; const RI: u8 = 32;
+// A bit of a code point's byte a row: stick, the gate, linker, consonant, a conjunct's mark, a control.
+// The regional indicators have no bit: they are told by their bytes.
+const STICK: u8 = 1; const GATE: u8 = 2; const LNK: u8 = 4; const CONS: u8 = 8; const IEXT: u8 = 16; const CTRL: u8 = 32;
 // Extend, as GB11 means it: what stands between a pictograph and a ZWJ.
 const GEXT: u8 = 64;
 // Of a page of four-byte code points, asked by the third byte: the block of that byte has rows of its own.
@@ -84,8 +85,8 @@ impl Tables {
         let kinds = |c: usize| {
             let (s, mut k) = (&p[c], 0u8);
             // The gate: what is not a matter of every chunk: the kinds left to another, ZWJ, a regional indicator.
-            if matches!(s.gcb, "Prepend" | "L" | "V" | "T" | "Regional_Indicator" | "Control" | "ZWJ") { k |= GATE; }
-            if s.gcb == "Regional_Indicator" { k |= RI; }
+            if matches!(s.gcb, "Prepend" | "L" | "V" | "T" | "Regional_Indicator" | "ZWJ") { k |= GATE; }
+            if s.gcb == "Control" { k |= CTRL; }
             if s.gcb == "Extend" { k |= GEXT; }
             if left(c) { k |= STICK; }
             if s.incb == "Linker" { k |= LNK; }
@@ -104,7 +105,7 @@ impl Tables {
             if c < 0x10000 { rows.entry(key(c)).or_insert([0; 64])[c & 63] = ks; } else { rows2.entry((key(c), (c >> 6 & 63) as u8)).or_insert([0; 64])[c & 63] = ks; }
         }
         // Of the planes from the fourth on, a block that is all Control has no rows: its page says so.
-        let pure: Vec<((u8, u8), u8)> = rows2.iter().filter(|(k, r)| k.0.0 >= 0xF1 && r.iter().all(|&x| x == GATE)).map(|(&k, _)| k).collect();
+        let pure: Vec<((u8, u8), u8)> = rows2.iter().filter(|(k, r)| k.0.0 >= 0xF1 && r.iter().all(|&x| x == CTRL)).map(|(&k, _)| k).collect();
         for k in &pure { rows2.remove(k); }
         for &(k, _) in rows2.keys() { rows.entry(k).or_insert([0; 64]); }
         let mut by: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
@@ -124,15 +125,15 @@ impl Tables {
             if let Some((s, m)) = *u { props[128 + s2] = rows2[&(used[s as usize].unwrap(), m)]; }
         }
         // A page is a block as any other, asked by the third byte: nothing where the block of that byte has
-        // no rows, the gate and DEEP where it has, the gate alone where it was all Control.
+        // no rows, the gate and DEEP where it has, a control where it was all Control.
         for &(k, m) in rows2.keys() { props[slot(k)][m as usize] = GATE | DEEP; }
-        for &(k, m) in &pure { assert!(rows.contains_key(&k), "a page of controls and nothing else"); props[slot(k)][m as usize] = GATE; }
+        for &(k, m) in &pure { assert!(rows.contains_key(&k), "a page of controls and nothing else"); props[slot(k)][m as usize] = CTRL; }
         // The page U+1F000..1FFFF has two things only, and both are told by their bytes: the flags and the
         // skin tones. Its two blocks are the gate alone, and the kernel compares.
         let page = (0xF0u8, 0x1Fu8);
         let mine: Vec<u8> = rows2.keys().filter(|k| k.0 == page).map(|k| k.1).collect();
         assert_eq!(mine, [0x07, 0x0F], "the blocks of U+1Fxxx that have rows");
-        for c in 0x1F1C0..0x1F200 { assert_eq!(kinds(c), if c >= 0x1F1E6 { GATE | RI } else { 0 }, "{c:X}"); }
+        for c in 0x1F1C0..0x1F200 { assert_eq!(kinds(c), if c >= 0x1F1E6 { GATE } else { 0 }, "{c:X}"); }
         for c in 0x1F3C0..0x1F400 { assert_eq!(kinds(c), if c >= 0x1F3FB { STICK | IEXT | GEXT } else { 0 }, "{c:X}"); }
         for m in mine { props[slot(page)][m as usize] = GATE; }
         let at = |c: usize| props[slot(key(c))][c & 63];
@@ -239,12 +240,12 @@ impl Block {
         let props = unsafe { _mm512_loadu_si512(k.t.props[s].as_ptr().cast()) };
         // The same as rows, a bit a code point in every quadword: the chunk with no emoji asks those.
         let row = |r: u8| unsafe { _mm512_set1_epi64(_mm512_test_epi8_mask(props, _mm512_set1_epi8(r as i8)) as i64) };
-        Block { slot: unsafe { _mm512_set1_epi8(s as i8) }, props, row: [row(STICK), row(GATE), row(LNK), row(CONS), row(IEXT)], indic: unsafe { _mm512_test_epi8_mask(props, _mm512_set1_epi8((LNK | CONS) as i8)) } != 0, idle: 0 }
+        Block { slot: unsafe { _mm512_set1_epi8(s as i8) }, props, row: [row(STICK), row(GATE | CTRL), row(LNK), row(CONS), row(IEXT)], indic: unsafe { _mm512_test_epi8_mask(props, _mm512_set1_epi8((LNK | CONS) as i8)) } != 0, idle: 0 }
     }
 }
 /// The two blocks last seen, by name and not by number: so they stay in registers.
 #[derive(Clone, Copy)]
-struct Seen { a: Block, b: Block, armed: bool, join: u64, odd: u64, fast: bool, prev: bool, until: *const u8, step: usize }
+struct Seen { a: Block, b: Block, armed: bool, join: u64, odd: u64, ctl: bool, fast: bool, prev: bool, until: *const u8, step: usize }
 
 /// A chunk with all its ways gone: the emoji's, a new block's. Not inlined: what it needs stays its own.
 #[cold]
@@ -312,7 +313,9 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, boo
         let (mut spec, zwj) = (0, zraw);
         // Of the code points whose own block was asked: linker, consonant, a conjunct's mark, flag, Extend.
         let (mut dl, mut dc) = (0u64, 0u64);
-        let (mut di, mut dg, mut dr): (u64, u64, u64);
+        let (mut di, mut dg, dr): (u64, u64, u64);
+        // The controls of four bytes whose own block was asked.
+        let mut dx = 0u64;
         {
             // A code point of four bytes whose own block has rows: the gate stands for it. Its byte is read
             // from those rows, one code point at a time: the skin tones, the flags, the scripts of the
@@ -336,14 +339,13 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, boo
                     for r in 0..7 { own[r] |= (byte >> r & 1) << i; }
                 }
                 stick |= own[0];
-                dl = own[2]; dc = own[3]; di |= own[4]; dr |= own[5]; dg |= own[6];
+                dl = own[2]; dc = own[3]; di |= own[4]; dx = own[5]; dg |= own[6];
                 shallow | own[1]
             };
             // Regional indicators go by twos from where their run begins: no boundary before the second of two.
             // A bit a code point, so that a run is a run of bits; then as the backslashes of a string are told
             // apart, the ones that escape from the ones escaped; then a bit a byte again.
             let ri = dr;
-            let ri = ask!(RI) | ri;
             spec |= gate & !zwj & !ri;
             {
                 const ODD: u64 = 0xAAAA_AAAA_AAAA_AAAA;
@@ -418,6 +420,20 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> (u64, boo
             let ctrl = _mm512_min_epu8(_mm512_and_si512(before, b(0xE0)), _mm512_xor_si512(before, b(0x7F)));
             gone &= !_mm512_mask_testn_epi8_mask(stick, ctrl, b(0xFF));
         }
+        // Nor after a control that is not ASCII. The control's bytes are a run to pass: an addition passes
+        // it and lands on the code point after, and what it carries out of the chunk the next chunk adds.
+        // Controls one after another are one run, and each adds its own bit: the bits that fall inside the
+        // run are not what is asked.
+        let nctl = ask!(CTRL) | dx;
+        if (nctl != 0) | seen.ctl {
+            let pass = !starts | nctl;
+            let (a, d1) = nctl.overflowing_add(pass);
+            let (a, d2) = a.overflowing_add(seen.ctl as u64);
+            seen.ctl = d1 | d2;
+            // The chunk that is handed a control is not the filter's: said where the filter looks anyway.
+            if seen.ctl && seen.until < p.add(128) { seen.until = p.add(128); }
+            gone &= !(a & !pass);
+        }
         // The first code point of the chunk, a mark, after a control that is not ASCII and that began in a chunk gone
         // the fast way: nobody saw the control.
         if seen.prev { let first = starts & starts.wrapping_neg(); if stick & first != 0 && has(&k.t.cp_ctrl, decode(back(p.add(first.trailing_zeros() as usize)))) { gone &= !first; } }
@@ -466,7 +482,7 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> (u64, bool) {
         seen.prev = prev;
         let z = _mm512_ternarylogic_epi64(_mm512_xor_si512(v0, b(0xE2)), _mm512_xor_si512(v1, b(0x80)), _mm512_xor_si512(v2, b(0x8D)), 0xFE);
         let emo = _mm512_testn_epi8_mask(_mm512_min_epu8(z, _mm512_andnot_si512(v0, b(0xF0))), b(0xFF)) != 0;
-        if emo { return whole(k, seen, p, carried); }
+        if emo | seen.ctl { return whole(k, seen, p, carried); }
         let live = _mm512_testn_epi8_mask(whose, b(0xFF));
         let mut eq0 = _mm512_mask_cmpeq_epi8_mask(live, slot, seen.a.slot);
         let mut eq1 = _mm512_mask_cmpeq_epi8_mask(live, slot, seen.b.slot);
@@ -485,8 +501,9 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> (u64, bool) {
             if left != 0 { return whole(k, seen, p, carried); }
         }
         macro_rules! ask { ($r:expr) => { { let r = ($r as u8).trailing_zeros() as usize; _mm512_mask_bitshuffle_epi64_mask(eq0, seen.a.row[r], last) | _mm512_mask_bitshuffle_epi64_mask(eq1, seen.b.row[r], last) } } }
-        // With no emoji the gate is a jamo, Prepend, a control: the chunk is another's.
+        // With no emoji the gate is a jamo, Prepend or a control: seldom, and the whole chunk's matter.
         let (stick, gate) = (ask!(STICK), ask!(GATE));
+        if gate != 0 { return whole(k, seen, p, carried); }
         seen.odd = 0;
         let starts = _mm512_cmpgt_epi8_mask(v0, b(0xBF));
         let mut join = carried;
@@ -513,14 +530,14 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> (u64, bool) {
         // The first code point of the chunk, a mark, after a control that is not ASCII and that began in a chunk gone
         // the fast way: nobody saw the control.
         if prev { let first = starts & starts.wrapping_neg(); if stick & first != 0 && has(&k.t.cp_ctrl, decode(back(p.add(first.trailing_zeros() as usize)))) { gone &= !first; } }
-        (starts & !gone & !crlf & !join, gate != 0)
+        (starts & !gone & !crlf & !join, false)
     }
 }
 
 
 /// The boundaries of the chunks `0..chunks` of the text at `buf[before..]`, a bit a byte into `bounds`,
-/// and into `good` a bit a chunk: whether the chunk is the kernel's. One that is not has a jamo, Prepend
-/// or a control that is not ASCII, and its bits and those of the chunk after it are not to be used.
+/// and into `good` a bit a chunk: whether the chunk is the kernel's. One that is not has a jamo or
+/// Prepend, and its bits and those of the chunk after it are not to be used.
 ///
 /// Reads 4 bytes before the text and, after the last chunk, 6 bytes; a ZWJ may send it back over the
 /// Extend before it as far as they go, and a byte of zero or any code point that is not Extend stops it.
@@ -531,7 +548,7 @@ pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bound
         let two = |a: &[u8; 128]| [_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(a.as_ptr().add(64).cast())];
         let k = K { t, lo: two(&t.lo), len: two(&t.len), g: _mm512_loadu_si512(t.g.as_ptr().cast()), v: two(&t.v) };
         let none = Block { slot: _mm512_set1_epi8(-1), props: _mm512_setzero_si512(), row: [_mm512_setzero_si512(); 5], indic: false, idle: 0 };
-        let mut seen = Seen { a: none, b: none, armed: false, join: 0, odd: 0, fast: false, prev: false, until: core::ptr::null(), step: 0 };
+        let mut seen = Seen { a: none, b: none, armed: false, join: 0, odd: 0, ctl: false, fast: false, prev: false, until: core::ptr::null(), step: 0 };
         let text = buf.as_ptr().add(before);
         for (w, word) in good.iter_mut().enumerate().take(chunks.div_ceil(64)) {
             let mut bits = 0u64;
