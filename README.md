@@ -11,9 +11,11 @@ assert_eq!(clusters.get(1), Some("🇨🇿"));
 ```
 
 It runs on any machine and gives the same answers on each. With AVX-512
-(VBMI and BITALG) and BMI2 a kernel passes the text 64 bytes a step;
-without them the rules go as a table, eight bytes a step where the text
-lets them. Not released yet: see what is missing, at the end.
+(VBMI and BITALG) and BMI2 a kernel passes the text 64 bytes a step.
+Without them the rules go as a table, eight bytes a step where the text
+lets them, and with AVX2 or NEON the kernel's filter is asked first and
+takes most of a text that has few marks. Not released yet: see what is
+missing, at the end. Every trick it stands on is listed before that.
 
 ## The method
 
@@ -117,23 +119,6 @@ three times as fast as by the words, Chinese nearly so, Arabic twice;
 Hindi, Tamil and Thai as before. With NEON the tests pass under qemu
 and nothing has been timed.
 
-GB/s on the same machine and texts as below, for `clusters` and a count
-of them, by the table alone, without the filter, and with the vectors
-of the ASCII runs held to AVX2:
-
-| text | by the table | unicode-segmentation |
-|---|---|---|
-| English | 25.5 | 1.06 |
-| Chinese | 2.3 | 0.51 |
-| emoji test | 3.5 | 0.73 |
-| Thai | 2.3 | 0.37 |
-| Arabic | 2.0 | 0.36 |
-| Tamil | 1.9 | 0.28 |
-| Russian | 1.6 | 0.31 |
-| Hindi | 1.6 | 0.20 |
-| Japanese | 1.5 | 0.29 |
-| Korean | 1.3 | 0.17 |
-
 ## The oracle
 
 The rules of UAX #29 written as a machine of 13 states are the
@@ -168,38 +153,84 @@ cargo fuzz run clusters
 cargo fuzz run pieces
 ```
 
-## Numbers
+## Benchmarks
 
-Of the kernel, as the bitmap alone. GB/s on one core of a Ryzen AI 5 340 (Zen 5), `target-cpu=native`,
-texts of 100 to 670 kB from Wikipedia and an emoji test file.
+A first cut. One core of a Ryzen AI 5 340 (Zen 5), `target-cpu=native`,
+texts of 100 to 670 kB from Wikipedia and an emoji test file. The
+machine was held to 3.4 GHz when these were taken, so every number is
+some quarter under what it does at full clock; the columns were taken
+together and stand to each other as they would there. The example
+`bench` prints these tables.
+
+Every column counts the clusters of a text. For zwj that is
+`clusters(text).len()`, the bitmap made and counted; for the others the
+count of their iterator. `zwj` is the kernel. `filter and table` is
+what a machine with AVX2 and no AVX-512 does, and `table` what a
+machine with neither does, both run here by a segmenter told to go
+without the kernel; their runs of ASCII still go by the vectors this
+machine has.
 
 A text passed over and over is a text the branch predictor knows by
-heart. The first column is zwj on a text it has not seen: the lines of
-the corpus in a new order, 16 MiB of it. That is the number to quote.
-The other columns are the same text again and again, which is the kinder
-measurement.
+heart. So first a text nobody has seen: the lines of the file in a new
+order, 16 MiB of it. These are the numbers to quote, GB/s:
 
-| text | zwj, new text | zwj | xutf 1.6 | fast-grapheme-segmenter | icu4x | unicode-segmentation |
-|---|---|---|---|---|---|---|
-| English | 24.6 | 27.5 | 29.1 | 9.5 | 0.24 | 1.19 |
-| Chinese | 22.6 | 25.7 | 1.49 | 1.37 | 0.26 | 0.48 |
-| Russian | 21.4 | 24.6 | 0.65 | 0.95 | 0.28 | 0.30 |
-| Japanese | 20.8 | 23.7 | 0.90 | 0.92 | 0.28 | 0.29 |
-| Korean | 20.3 | 23.3 | 0.56 | 1.00 | 0.25 | 0.17 |
-| Thai | 12.6 | 15.5 | 1.10 | 1.02 | 0.28 | 0.36 |
-| Arabic | 11.2 | 16.4 | 0.83 | 0.98 | 0.27 | 0.35 |
-| Tamil | 10.5 | 12.7 | 0.74 | 0.70 | 0.32 | 0.28 |
-| Hindi | 8.0 | 8.4 | 0.56 | 0.59 | 0.27 | 0.19 |
-| emoji test | 3.6 | 4.5 | 5.4 | 3.8 | 0.25 | 0.76 |
+| text | zwj | zwj, filter and table | zwj, table | xutf | fast-grapheme-segmenter | finl_unicode | bstr | unicode-segmentation | icu4x |
+|---|---|---|---|---|---|---|---|---|---|
+| English | 16.01 | 12.74 | 12.30 | 8.81 | 4.62 | 0.46 | 0.19 | 1.05 | 0.24 |
+| Chinese | 20.18 | 4.70 | 1.79 | 1.24 | 1.37 | 0.54 | 0.11 | 0.45 | 0.26 |
+| Russian | 19.02 | 4.04 | 1.40 | 0.59 | 0.85 | 0.48 | 0.08 | 0.28 | 0.28 |
+| Japanese | 15.60 | 4.00 | 1.22 | 0.80 | 0.92 | 0.64 | 0.07 | 0.27 | 0.28 |
+| Korean | 18.11 | 3.97 | 1.16 | 0.51 | 0.89 | 0.36 | 0.05 | 0.16 | 0.24 |
+| Thai | 11.69 | 1.88 | 1.91 | 0.97 | 1.04 | 0.50 | 0.09 | 0.34 | 0.28 |
+| Arabic | 10.44 | 2.38 | 1.56 | 0.73 | 0.94 | 0.45 | 0.08 | 0.32 | 0.26 |
+| Tamil | 10.60 | 1.60 | 1.63 | 0.67 | 0.76 | 0.55 | 0.08 | 0.27 | 0.30 |
+| Hindi | 7.44 | 1.38 | 1.38 | 0.51 | 0.56 | 0.46 | 0.08 | 0.18 | 0.26 |
+| emoji test | 3.44 | 2.57 | 2.63 | 3.94 | 2.53 | 0.44 | 0.09 | 0.68 | 0.24 |
 
-It loses twice. On English `xutf` has a path for ASCII that is a little
-shorter. On the emoji test file, where every chunk goes to the slow
-path, `xutf` is faster as well.
+The same text again and again, which is the kinder measurement, GB/s:
+
+| text | zwj | zwj, filter and table | zwj, table | xutf | fast-grapheme-segmenter | finl_unicode | bstr | unicode-segmentation | icu4x |
+|---|---|---|---|---|---|---|---|---|---|
+| English | 24.91 | 25.78 | 25.11 | 29.14 | 9.53 | 0.45 | 0.19 | 1.05 | 0.23 |
+| Chinese | 23.22 | 6.89 | 2.28 | 1.41 | 1.33 | 0.54 | 0.11 | 0.44 | 0.25 |
+| Russian | 22.79 | 5.00 | 1.60 | 0.62 | 0.97 | 0.48 | 0.08 | 0.29 | 0.27 |
+| Japanese | 21.58 | 4.70 | 1.41 | 0.85 | 0.93 | 0.66 | 0.07 | 0.28 | 0.27 |
+| Korean | 20.13 | 4.42 | 1.28 | 0.54 | 1.01 | 0.37 | 0.04 | 0.16 | 0.24 |
+| Thai | 14.65 | 2.23 | 2.22 | 1.06 | 1.07 | 0.52 | 0.09 | 0.35 | 0.27 |
+| Arabic | 15.38 | 3.64 | 1.92 | 0.78 | 1.00 | 0.46 | 0.08 | 0.33 | 0.26 |
+| Tamil | 12.16 | 1.84 | 1.85 | 0.72 | 0.87 | 0.56 | 0.08 | 0.27 | 0.30 |
+| Hindi | 7.98 | 1.59 | 1.59 | 0.55 | 0.57 | 0.48 | 0.08 | 0.19 | 0.26 |
+| emoji test | 4.32 | 3.72 | 3.52 | 5.36 | 3.83 | 0.45 | 0.08 | 0.67 | 0.23 |
+
+Short strings, ns a call. The first column is `count`, which makes no
+bitmap:
+
+| string | zwj, a count alone | zwj | zwj, filter and table | zwj, table | xutf | fast-grapheme-segmenter | finl_unicode | bstr | unicode-segmentation | icu4x |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ASCII, 5 bytes | 3.2 | 8.5 | 8.5 | 8.5 | 3.9 | 10.5 | 12.5 | 23.1 | 11.6 | 24.3 |
+| ASCII, 60 bytes | 16.3 | 19.1 | 18.9 | 19.1 | 3.9 | 16.8 | 145.2 | 375.7 | 61.2 | 259.3 |
+| Czech, 29 bytes | 12.2 | 12.2 | 41.1 | 41.1 | 54.6 | 26.6 | 49.6 | 442.5 | 126.9 | 102.9 |
+| Korean, 26 bytes | 12.0 | 11.9 | 32.1 | 31.9 | 36.4 | 24.8 | 36.3 | 476.1 | 125.0 | 87.1 |
+| Czech, 275 bytes | 53.8 | 53.6 | 98.6 | 236.2 | 447.2 | 198.5 | 492.6 | 3902.4 | 1055.8 | 929.9 |
+| Hindi, 118 bytes | 60.5 | 59.8 | 120.6 | 104.5 | 139.1 | 72.9 | 119.5 | 1720.6 | 624.9 | 234.0 |
+| emoji with ZWJ, 27 bytes | 43.6 | 44.2 | 40.3 | 40.3 | 25.2 | 23.5 | 27.0 | 279.1 | 88.3 | 62.0 |
+| emoji with ZWJ, 50 bytes | 60.2 | 62.2 | 74.7 | 70.5 | 41.6 | 40.4 | 68.5 | 541.7 | 133.4 | 173.5 |
+| a flag and a mark in English, 76 bytes | 70.5 | 70.1 | 37.9 | 33.9 | 19.1 | 21.6 | 168.3 | 618.0 | 109.9 | 355.6 |
+
+Where it loses. On the emoji test file every chunk goes to the kernel's
+slow path, and `xutf` is faster there. On English passed again and
+again `xutf` has a shorter path for ASCII; on a new text it has not. A
+short string of ASCII is looked at a byte at a time before anything
+else, which sixty bytes show. A short string with an emoji or a mark
+pays for what the kernel makes before its first chunk: under 32 bytes
+it goes by the table for that, and a string that is mostly ASCII would
+be better off there for longer.
 
 The scripts fall into two groups. Where marks are rare, nearly every
-chunk passes the filter. In Thai, Arabic, Tamil and Hindi a chunk in
-every few holds a mark, and the cost is the branch that tells the two
-kinds of chunk apart, not the work in either.
+chunk passes the filter, with the kernel or without it. In Thai,
+Arabic, Tamil and Hindi a chunk in every few holds a mark: with the
+kernel the cost is the branch that tells the two kinds of chunk apart,
+and without it the filter stands aside and the words do the work.
 
 ## The API
 
@@ -255,6 +286,7 @@ nix develop                         # the toolchain, cargo-nextest, cargo-fuzz, 
 cargo run --release --example tables      # src/tables.bin, which the library is built with
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
 LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench -- corpus/*.txt    # the tables above
 cargo fuzz run clusters           # any bytes, every way the library has against unicode-segmentation
 cargo fuzz run pieces             # every question of the pieces, lines and clusters of a part
 cargo nextest run --target aarch64-unknown-linux-gnu   # the tests of the other architecture, under qemu
@@ -262,6 +294,134 @@ cargo nextest run --target aarch64-unknown-linux-gnu   # the tests of the other 
 
 `corpus/` is not in the tree either: any UTF-8 text will do. The tests
 need `ucd/`, and read `corpus/` if it is there.
+
+## The tricks
+
+Everything the library stands on, from the widest vectors down to a
+word of 64 bits. None of them is new by itself; most come from JSON
+parsers, UTF-8 validators and chess programs.
+
+**With AVX-512.**
+
+- *A table asked by a byte.* `vpermb` looks 64 bytes up in a table of
+  64 and `vpermi2b` in one of 128, each byte by its own value. The
+  hash, the filter, the rows of pictographs and the pairs of UTF-8 are
+  all this one instruction.
+- *A perfect hash by displacement.* A code point's key is its lead and
+  the byte after. Every lead has an offset, and the slot is the next
+  byte plus the offset, modulo 128. The offsets are fitted greedily,
+  the leads with most keys first. A second table says whose a slot is,
+  so a key that was never placed is told by one xor.
+- *An interval by one subtraction.* `x - lo`, then less `len` with
+  saturation, is zero exactly where `x` is in `lo..=lo+len`, and the
+  interval may go around the end of the byte. One test for a zero byte
+  (`vptestnmb`) says whether any code point of a chunk is in its.
+- *A bit of a row for every byte.* The properties of a block of 64 code
+  points are a word of 64 bits a property. `vpshufbitqmb` gives every
+  byte of the chunk the bit of that word its low six bits name: one
+  instruction asks a property of all the code points of a chunk. The
+  two blocks last seen are kept in registers.
+- *Three bytes compared at once.* A ZWJ is E2 80 8D: three xors and one
+  ternary logic.
+- *An addition that passes a run.* Where a run of ones is to be
+  crossed, add a one at its start: the carry runs through and lands on
+  the bit after. An Indic conjunct is a linker, marks, and a consonant,
+  so `linker + pass` lands on the consonant. The carry out of the word
+  is what the next chunk is handed. JSON parsers find the end of a
+  string so.
+- *The parity of a run*, as the backslashes of a string are told apart,
+  those that escape from those escaped: a subtraction against a word of
+  alternating bits. Regional indicators go by twos.
+- *A change of coordinates.* `pext` by the mask of starts turns a bit a
+  byte into a bit a code point, and `pdep` turns it back. In between,
+  the code point after is a shift by one, whatever its bytes.
+- *A code point with no branch.* Four bytes read as a number, their
+  leading ones counted, and `pext` by the mask of that length.
+- *The neighbour by a count of zeros.* The last code point under a bit
+  that is not a mark is the highest set bit of a mask: `lzcnt`.
+- *Hangul as arithmetic.* A syllable is three phases and a class is a
+  first phase and a last. Whether a syllable is LV or LVT is its number
+  modulo 28, and 4096 and 64 are both 8 modulo 28, so the residue is a
+  sum of two lookups of its bytes.
+- *A branch the bytes decide.* What sends a chunk to the slow path is a
+  lead of four bytes or a ZWJ, seen before any table is asked.
+- *A filter that learns to keep quiet.* After a chunk it stops, it is
+  not asked for a while, and twice as long after every stop that comes
+  soon.
+- *Loads under a mask.* A short text is read where it lies, with no
+  byte past its end touched and no copy made.
+- *UTF-8 by masks.* The continuations must be where the leads want
+  them: three masks of leads, shifted by one, two and three. Whether a
+  lead and the byte after are a pair UTF-8 has is one lookup, one sum
+  and its top bit. The same masks count code points and units of
+  UTF-16.
+- *Lines* are two compares and a bit carried.
+
+**With AVX2.**
+
+- *A table of 64 from tables of sixteen.* `vpshufb` looks a byte up in
+  sixteen, and gives zero where the index has its top bit. Xor the
+  index with a row's number and add 0x70 with saturation: an index of
+  that row is left with its low four bits and no top bit, any other
+  goes over the top. So every row is asked with all the indices and
+  the answers are ored.
+- *An unsigned compare* is a maximum and an equality.
+
+**With NEON.**
+
+- *A table of 64 in one instruction.* `tbl` over four registers; an
+  index past the table gives zero, so a table of 128 is two lookups,
+  the second by the index less 64, ored.
+- *A mask out of a vector.* And with the weights of bits, then a sum
+  across each half.
+
+**Through hakmem.** Runs of ASCII 64 bytes a step and the count of bits
+by whatever vectors the machine has, and the rank and select directory
+over the bitmap.
+
+**In a word of 64 bits.**
+
+- *Tests of all bytes at once.* No byte with the top bit, none under
+  0x20, none 0x7F: a subtraction and an and each, as on a chessboard.
+- *Black magic bitboards.* Eight bytes from the start of a code point
+  are a word. The bits that do not tell its kind are set, the word is
+  multiplied by a number that goes with the lead, and the top sixteen
+  bits of the product are where the kind is, in one table of 64 KiB.
+  For leads of three and four bytes the number is made, not searched
+  for.
+- *The kernel's addition, inside a word.* A byte that lets a linker
+  through is all ones, so the carry runs through whole bytes and from
+  one word into the next.
+- *A bit from every byte by a multiplication*, as the squares of a
+  file are brought together.
+- *The first blocker.* `x & -x` is the first byte that stops a run and
+  one less is every bit below it, as the A/B bitboards take a ray.
+- *A word of the answer kept in a register* until it is full.
+- *The text read where it lies.* A word read across two writes of a
+  copy waits for both.
+- *A run that was short is not looked for again at once*: the machine
+  alone for twice as many code points after every short run.
+
+**The rules.**
+
+- *A machine of 13 states* is the reference, and a table of it is the
+  slow path. Its transition monoid has 23 elements and one group, Z2,
+  which is why the rules have closed forms.
+- *Classes that forget.* After some classes the machine is in one state
+  whatever came before. They are worked out from the machine, not
+  written down, and everything that skips text stands on them: the
+  soft runs, the state after a run, and the clusters of a part of a
+  text, which are found by walking back to such a code point.
+
+**The answer.**
+
+- *A bitmap, and a directory made when it is first needed.* Counting
+  and iterating never need it.
+- *Near before far.* The boundary before or after a byte is looked for
+  in a few words of the bitmap by a count of zeros, and only then by
+  rank and select.
+- *A short text asks nothing of the allocator*: its bitmap is kept
+  with the pieces, and a text of ASCII is told by a look.
 
 ## What is missing
 
