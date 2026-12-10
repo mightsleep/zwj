@@ -156,11 +156,11 @@ cargo fuzz run pieces
 ## Benchmarks
 
 A first cut. One core of a Ryzen AI 5 340 (Zen 5), `target-cpu=native`,
-texts of 100 to 670 kB from Wikipedia and an emoji test file. The
-machine was held to 3.4 GHz when these were taken, so every number is
-some quarter under what it does at full clock; the columns were taken
-together and stand to each other as they would there. The example
-`bench` prints these tables.
+texts of 100 to 670 kB from Wikipedia and an emoji test file. One run
+of a notebook whose clock moves: between runs a number moves by a
+tenth, and by a quarter when the machine holds itself back. The
+columns of a table were taken together. The example `bench` prints
+these tables.
 
 Every column counts the clusters of a text. For zwj that is
 `clusters(text).len()`, the bitmap made and counted; for the others the
@@ -176,55 +176,57 @@ order, 16 MiB of it. These are the numbers to quote, GB/s:
 
 | text | zwj | zwj, filter and table | zwj, table | xutf | fast-grapheme-segmenter | finl_unicode | bstr | unicode-segmentation | icu4x |
 |---|---|---|---|---|---|---|---|---|---|
-| English | 16.01 | 12.74 | 12.30 | 8.81 | 4.62 | 0.46 | 0.19 | 1.05 | 0.24 |
-| Chinese | 20.18 | 4.70 | 1.79 | 1.24 | 1.37 | 0.54 | 0.11 | 0.45 | 0.26 |
-| Russian | 19.02 | 4.04 | 1.40 | 0.59 | 0.85 | 0.48 | 0.08 | 0.28 | 0.28 |
-| Japanese | 15.60 | 4.00 | 1.22 | 0.80 | 0.92 | 0.64 | 0.07 | 0.27 | 0.28 |
-| Korean | 18.11 | 3.97 | 1.16 | 0.51 | 0.89 | 0.36 | 0.05 | 0.16 | 0.24 |
-| Thai | 11.69 | 1.88 | 1.91 | 0.97 | 1.04 | 0.50 | 0.09 | 0.34 | 0.28 |
-| Arabic | 10.44 | 2.38 | 1.56 | 0.73 | 0.94 | 0.45 | 0.08 | 0.32 | 0.26 |
-| Tamil | 10.60 | 1.60 | 1.63 | 0.67 | 0.76 | 0.55 | 0.08 | 0.27 | 0.30 |
-| Hindi | 7.44 | 1.38 | 1.38 | 0.51 | 0.56 | 0.46 | 0.08 | 0.18 | 0.26 |
-| emoji test | 3.44 | 2.57 | 2.63 | 3.94 | 2.53 | 0.44 | 0.09 | 0.68 | 0.24 |
+| English | 22.76 | 17.65 | 16.74 | 12.26 | 6.20 | 0.46 | 0.19 | 1.08 | 0.25 |
+| Chinese | 20.84 | 4.77 | 1.80 | 1.25 | 1.38 | 0.55 | 0.11 | 0.45 | 0.27 |
+| Russian | 19.59 | 4.09 | 1.44 | 0.60 | 0.87 | 0.48 | 0.08 | 0.29 | 0.29 |
+| Japanese | 19.21 | 4.10 | 1.24 | 0.82 | 0.93 | 0.66 | 0.07 | 0.27 | 0.28 |
+| Korean | 18.64 | 4.04 | 1.18 | 0.51 | 0.91 | 0.36 | 0.05 | 0.17 | 0.25 |
+| Thai | 11.96 | 1.93 | 1.95 | 0.99 | 1.09 | 0.52 | 0.09 | 0.35 | 0.29 |
+| Arabic | 10.67 | 2.43 | 1.59 | 0.74 | 0.96 | 0.47 | 0.08 | 0.33 | 0.27 |
+| Tamil | 11.05 | 1.66 | 1.68 | 0.69 | 0.78 | 0.54 | 0.08 | 0.27 | 0.32 |
+| Hindi | 7.68 | 1.41 | 1.42 | 0.53 | 0.58 | 0.48 | 0.08 | 0.19 | 0.27 |
+| emoji test | 3.56 | 2.62 | 2.71 | 4.00 | 2.57 | 0.45 | 0.09 | 0.69 | 0.25 |
 
 The same text again and again, which is the kinder measurement, GB/s:
 
 | text | zwj | zwj, filter and table | zwj, table | xutf | fast-grapheme-segmenter | finl_unicode | bstr | unicode-segmentation | icu4x |
 |---|---|---|---|---|---|---|---|---|---|
-| English | 24.91 | 25.78 | 25.11 | 29.14 | 9.53 | 0.45 | 0.19 | 1.05 | 0.23 |
-| Chinese | 23.22 | 6.89 | 2.28 | 1.41 | 1.33 | 0.54 | 0.11 | 0.44 | 0.25 |
-| Russian | 22.79 | 5.00 | 1.60 | 0.62 | 0.97 | 0.48 | 0.08 | 0.29 | 0.27 |
-| Japanese | 21.58 | 4.70 | 1.41 | 0.85 | 0.93 | 0.66 | 0.07 | 0.28 | 0.27 |
-| Korean | 20.13 | 4.42 | 1.28 | 0.54 | 1.01 | 0.37 | 0.04 | 0.16 | 0.24 |
-| Thai | 14.65 | 2.23 | 2.22 | 1.06 | 1.07 | 0.52 | 0.09 | 0.35 | 0.27 |
-| Arabic | 15.38 | 3.64 | 1.92 | 0.78 | 1.00 | 0.46 | 0.08 | 0.33 | 0.26 |
-| Tamil | 12.16 | 1.84 | 1.85 | 0.72 | 0.87 | 0.56 | 0.08 | 0.27 | 0.30 |
-| Hindi | 7.98 | 1.59 | 1.59 | 0.55 | 0.57 | 0.48 | 0.08 | 0.19 | 0.26 |
-| emoji test | 4.32 | 3.72 | 3.52 | 5.36 | 3.83 | 0.45 | 0.08 | 0.67 | 0.23 |
+| English | 25.39 | 25.84 | 25.29 | 29.23 | 9.64 | 0.46 | 0.19 | 0.97 | 0.24 |
+| Chinese | 23.29 | 7.02 | 2.33 | 1.45 | 1.36 | 0.54 | 0.12 | 0.45 | 0.26 |
+| Russian | 22.78 | 5.11 | 1.62 | 0.63 | 0.98 | 0.47 | 0.08 | 0.28 | 0.28 |
+| Japanese | 21.71 | 4.77 | 1.44 | 0.87 | 0.97 | 0.65 | 0.07 | 0.28 | 0.28 |
+| Korean | 20.19 | 4.48 | 1.31 | 0.55 | 1.01 | 0.37 | 0.05 | 0.17 | 0.25 |
+| Thai | 14.65 | 2.24 | 2.26 | 1.08 | 1.10 | 0.54 | 0.09 | 0.35 | 0.29 |
+| Arabic | 15.48 | 3.71 | 1.95 | 0.80 | 1.02 | 0.47 | 0.08 | 0.33 | 0.26 |
+| Tamil | 12.32 | 1.88 | 1.89 | 0.74 | 0.88 | 0.57 | 0.09 | 0.28 | 0.31 |
+| Hindi | 8.12 | 1.61 | 1.61 | 0.56 | 0.60 | 0.47 | 0.08 | 0.19 | 0.27 |
+| emoji test | 4.39 | 3.77 | 3.57 | 5.40 | 3.88 | 0.44 | 0.09 | 0.72 | 0.24 |
 
 Short strings, ns a call. The first column is `count`, which makes no
 bitmap:
 
 | string | zwj, a count alone | zwj | zwj, filter and table | zwj, table | xutf | fast-grapheme-segmenter | finl_unicode | bstr | unicode-segmentation | icu4x |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ASCII, 5 bytes | 3.2 | 8.5 | 8.5 | 8.5 | 3.9 | 10.5 | 12.5 | 23.1 | 11.6 | 24.3 |
-| ASCII, 60 bytes | 16.3 | 19.1 | 18.9 | 19.1 | 3.9 | 16.8 | 145.2 | 375.7 | 61.2 | 259.3 |
-| Czech, 29 bytes | 12.2 | 12.2 | 41.1 | 41.1 | 54.6 | 26.6 | 49.6 | 442.5 | 126.9 | 102.9 |
-| Korean, 26 bytes | 12.0 | 11.9 | 32.1 | 31.9 | 36.4 | 24.8 | 36.3 | 476.1 | 125.0 | 87.1 |
-| Czech, 275 bytes | 53.8 | 53.6 | 98.6 | 236.2 | 447.2 | 198.5 | 492.6 | 3902.4 | 1055.8 | 929.9 |
-| Hindi, 118 bytes | 60.5 | 59.8 | 120.6 | 104.5 | 139.1 | 72.9 | 119.5 | 1720.6 | 624.9 | 234.0 |
-| emoji with ZWJ, 27 bytes | 43.6 | 44.2 | 40.3 | 40.3 | 25.2 | 23.5 | 27.0 | 279.1 | 88.3 | 62.0 |
-| emoji with ZWJ, 50 bytes | 60.2 | 62.2 | 74.7 | 70.5 | 41.6 | 40.4 | 68.5 | 541.7 | 133.4 | 173.5 |
-| a flag and a mark in English, 76 bytes | 70.5 | 70.1 | 37.9 | 33.9 | 19.1 | 21.6 | 168.3 | 618.0 | 109.9 | 355.6 |
+| ASCII, 5 bytes | 3.8 | 8.8 | 8.8 | 8.8 | 3.8 | 10.4 | 12.2 | 23.8 | 10.8 | 25.1 |
+| ASCII, 60 bytes | 5.3 | 9.7 | 9.7 | 9.7 | 3.9 | 16.4 | 141.5 | 378.3 | 61.4 | 251.9 |
+| Czech, 29 bytes | 12.2 | 12.0 | 41.2 | 42.2 | 52.2 | 26.7 | 46.3 | 415.9 | 122.0 | 99.8 |
+| Korean, 26 bytes | 12.3 | 12.0 | 31.1 | 31.3 | 35.9 | 24.6 | 36.5 | 463.7 | 121.3 | 83.8 |
+| Czech, 275 bytes | 53.0 | 51.3 | 100.1 | 233.2 | 428.9 | 192.8 | 481.3 | 3756.5 | 1043.6 | 904.8 |
+| Hindi, 118 bytes | 61.5 | 59.1 | 119.1 | 102.6 | 136.6 | 70.5 | 116.7 | 1658.0 | 612.9 | 242.7 |
+| emoji with ZWJ, 27 bytes | 46.7 | 45.6 | 39.3 | 39.5 | 24.7 | 22.9 | 26.7 | 262.5 | 88.3 | 61.8 |
+| emoji with ZWJ, 50 bytes | 64.2 | 63.4 | 74.2 | 68.8 | 41.1 | 39.4 | 65.5 | 517.9 | 131.8 | 164.2 |
+| a flag and a mark in English, 76 bytes | 46.2 | 45.8 | 38.0 | 32.4 | 18.9 | 21.4 | 165.6 | 574.0 | 108.0 | 341.2 |
 
 Where it loses. On the emoji test file every chunk goes to the kernel's
 slow path, and `xutf` is faster there. On English passed again and
 again `xutf` has a shorter path for ASCII; on a new text it has not. A
-short string of ASCII is looked at a byte at a time before anything
-else, which sixty bytes show. A short string with an emoji or a mark
-pays for what the kernel makes before its first chunk: under 32 bytes
-it goes by the table for that, and a string that is mostly ASCII would
-be better off there for longer.
+short string of ASCII costs a few nanoseconds more than there, and
+more again where the bitmap is made and not only the count. A short
+string with an emoji or a mark pays for what the kernel makes before
+its first chunk: under 32 bytes it goes by the table for that, and so
+does one with only a few code points of four bytes, an emoji or two in
+a line of text; `xutf` and `fast-grapheme-segmenter` are still half the
+time on those.
 
 The scripts fall into two groups. Where marks are rare, nearly every
 chunk passes the filter, with the kernel or without it. In Thai,

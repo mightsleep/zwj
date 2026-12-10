@@ -172,6 +172,13 @@ fn the_rules_as_a_table_answer_as_the_kernel() {
             }
         }
     }
+    // Short texts of ASCII alone, which are told by a look a word at a time: a CR at every place of every
+    // word, with its LF and without, and a byte that is not ASCII there.
+    for n in 0..40 {
+        for at in 0..=n {
+            for inner in ["\r\n", "\r", "\n", "é", "\u{7F}"] { texts.push(format!("{}{inner}{}", "a".repeat(at), "b".repeat(n - at))); }
+        }
+    }
     // What the filter lets through after what it stops, at every place of a step of its own: a linker
     // just before the step reaches the consonant the step starts with, and a control at the end of a step
     // let through keeps the mark after it apart.

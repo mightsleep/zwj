@@ -640,10 +640,11 @@ pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bound
 /// The bitmap of a short text where the filter lets every chunk of it through, which is most short texts
 /// that are not ASCII: the filter of `chunk` alone, with none of what a pass keeps from chunk to chunk made
 /// for it, and the text read where it lies. A byte the text has not is not read: the load is masked, and it
-/// is zero. False where the filter stops a chunk, and then `bounds` are not to be used; nor are the bits
-/// past the text.
+/// is zero. Nothing where it lets the text through. Where the filter stops a chunk, how many code points of
+/// four bytes the text has, which is what the caller picks its way by; and then `bounds` are not to be
+/// used. Nor are the bits past the text.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
-pub unsafe fn calm(t: &Tables, text: &[u8], bounds: &mut [u64]) -> bool {
+pub unsafe fn calm(t: &Tables, text: &[u8], bounds: &mut [u64]) -> Option<usize> {
     assert!(bounds.len() >= text.len().div_ceil(64));
     unsafe {
         // The 64 bytes from byte `at` of the text, which may be before its start or past its end.
@@ -664,11 +665,14 @@ pub unsafe fn calm(t: &Tables, text: &[u8], bounds: &mut [u64]) -> bool {
             let last = _mm512_mask_blend_epi8(lead, v2, v1);
             let of = |t: &[__m512i; 2]| _mm512_permutex2var_epi8(t[0], slot, t[1]);
             let stopped = _mm512_or_si512(_mm512_subs_epu8(_mm512_sub_epi8(last, of(&lo)), of(&len)), _mm512_xor_si512(of(&v), v0));
-            if _mm512_testn_epi8_mask(stopped, b(0xFF)) != 0 { return false; }
+            if _mm512_testn_epi8_mask(stopped, b(0xFF)) != 0 {
+                let fours = |c: usize| _mm512_cmpge_epu8_mask(from(64 * c as isize), b(0xF0)).count_ones() as usize;
+                return Some((0..text.len().div_ceil(64)).map(fours).sum());
+            }
             let crlf = _mm512_testn_epi8_mask(_mm512_or_si512(_mm512_xor_si512(before, b(13)), _mm512_xor_si512(v0, b(10))), b(0xFF));
             *out = _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf;
         }
-        true
+        None
     }
 }
 

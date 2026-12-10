@@ -24,6 +24,10 @@ use hakmem::{Lanes, Words};
 /// kernel makes for a pass costs more than the table's walk of so few.
 const TABLE: usize = 32;
 
+/// And where it has code points of four bytes and no more of them than this, whatever its length: a chunk
+/// with one goes the kernel's slow way, which costs more than the table's walk of a text that has few.
+const FOURS: usize = 6;
+
 /// What finds the clusters of a text: the tables, made once, and the way this machine goes by them.
 ///
 /// The clusters of a part of a text need no pass over what is before it. What the rules remember, they
@@ -140,6 +144,23 @@ fn ascii<I: Isa>(cpu: I, bytes: &[u8]) -> usize {
 #[inline(never)]
 fn ascii_run(bytes: &[u8]) -> usize {
     hakmem::dispatch!(|cpu| ascii(cpu, bytes))
+}
+
+/// Whether the bytes are ASCII with no CR among them: every such byte starts a cluster. Eight bytes a step,
+/// as a word: a byte with its top bit, or a CR, which is a zero byte of the word xored with CRs. The last
+/// word is the last eight bytes, over those already seen; fewer than eight are asked one by one. A text
+/// that is not such is mostly told by its first word.
+#[inline]
+fn plain(bytes: &[u8]) -> bool {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let bad = |at: usize| {
+        let w = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let cr = w ^ 0x0D * LOW;
+        (w | cr.wrapping_sub(LOW) & !cr) & 0x80 * LOW != 0
+    };
+    if bytes.len() < 8 { return bytes.iter().all(|&b| b < 0x80 && b != b'\r'); }
+    for at in (0..bytes.len() - 8).step_by(8) { if bad(at) { return false; } }
+    !bad(bytes.len() - 8)
 }
 
 /// Whether the kernel can run here: it is written for AVX-512 with VBMI and BITALG, and BMI2.
@@ -500,12 +521,12 @@ impl Segmenter {
 
     /// The bitmap of a short text, with nothing asked of the allocator and no lock taken: most texts a
     /// program is handed are short. One that is ASCII is told by a look. Another is asked of the kernel's
-    /// filter where it lies. What the filter stops goes by the table where it has few bytes, and through
-    /// the kernel from a copy on the stack where it has more. Without the kernel the filter is asked where
+    /// filter where it lies. What the filter stops goes by the table where it has few bytes or few code
+    /// points of four, and through the kernel from a copy on the stack otherwise. Without the kernel the filter is asked where
     /// there is NEON, and what it stops, or all, goes by the table.
     fn few(&self, text: &str) -> [u64; FEW / 64] {
         let (bytes, mut bits) = (text.as_bytes(), [0u64; FEW / 64]);
-        if bytes.iter().all(|&b| b < 0x80 && b != b'\r') {
+        if plain(bytes) {
             for (w, word) in bits.iter_mut().enumerate().take(bytes.len().div_ceil(64)) { *word = !0 >> (64 - (bytes.len() - 64 * w).min(64)); }
             return bits;
         }
@@ -516,8 +537,10 @@ impl Segmenter {
             // The filter alone, where it lets the text through: no copy and nothing made for a pass.
             // SAFETY, here and below: `with` saw the features the kernel is compiled for, which is what
             // `wide` says.
-            if unsafe { !crate::kernel::calm(&self.k, bytes, &mut bits) } {
-                if bytes.len() < self.table { return self.few_walked(text); }
+            if let Some(fours) = unsafe { crate::kernel::calm(&self.k, bytes, &mut bits) } {
+                // Or where it has a few code points of four bytes, an emoji or a flag or two in a line of
+                // text: those send a chunk the kernel's slow way, and the table has little to do.
+                if bytes.len() < self.table || self.table > 0 && (1..=FOURS).contains(&fours) { return self.few_walked(text); }
                 let mut buf = [0u8; BEFORE + FEW + AFTER];
                 buf[BEFORE..BEFORE + bytes.len()].copy_from_slice(bytes);
                 unsafe { crate::kernel::kernel(&self.k, &buf, BEFORE, chunks, &mut bits) };
@@ -544,7 +567,8 @@ impl Segmenter {
     }
 
     /// Short texts the kernel's filter stops go by the table where they have fewer bytes than this, and
-    /// through the kernel where they have more: for the measuring of where the one overtakes the other.
+    /// through the kernel where they have more, but for those with a few code points of four bytes; with
+    /// zero none goes by the table. For the measuring of where the one overtakes the other.
     #[doc(hidden)]
     pub fn table_below(self, bytes: usize) -> Segmenter {
         Segmenter { table: bytes, ..self }
@@ -556,7 +580,7 @@ impl Segmenter {
         let bytes = text.as_bytes();
         let seen = if bytes.len() >= 64 { ascii_run(bytes) } else { 0 };
         // Where the blocks stopped at a byte, the rest starts with it.
-        if bytes[seen..].iter().all(|&b| b < 0x80 && b != b'\r') {
+        if plain(&bytes[seen..]) {
             return bytes.len();
         }
         if bytes.len() <= self.short {
