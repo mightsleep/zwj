@@ -22,6 +22,7 @@ use hakmem::{Lanes, Words};
 
 /// A short text the kernel's filter stops goes by the table where it has fewer bytes than this: what the
 /// kernel makes for a pass costs more than the table's walk of so few.
+
 const TABLE: usize = 32;
 
 /// And where it has code points of four bytes and no more of them than this, whatever its length: a chunk
@@ -349,6 +350,12 @@ impl Segmenter {
 
     /// [`walked`](Self::walked) into `bits`, which are zeros and a word more than the text has.
     fn walk(&self, text: &str, bits: &mut [u64]) {
+        self.walk_from(text, bits, 0)
+    }
+
+    /// The walk, the filter not asked before the byte `ask`: whoever asked it of the bytes before was
+    /// stopped there, and that counts as the first stop.
+    fn walk_from(&self, text: &str, bits: &mut [u64], ask: usize) {
         use crate::filter::STEP;
         const LOW: u64 = 0x0101_0101_0101_0101;
         // A bit of every byte brought together, as the squares of a file are by a multiplication.
@@ -372,7 +379,7 @@ impl Segmenter {
         // many after every stop that follows one soon, and none after a step let through. `ask` is the
         // byte it is next asked at, which no text has where there is no filter: one compare a step is
         // all a text of marks pays.
-        let (mut ask, mut waits) = (if self.filter { 0 } else { usize::MAX }, 0usize);
+        let (mut ask, mut waits) = (if self.filter { ask } else { usize::MAX }, usize::from(ask > 0));
         while i < bytes.len() {
             let ch = text[i..].chars().next().unwrap();
             let class = self.class(ch);
@@ -523,7 +530,8 @@ impl Segmenter {
     /// program is handed are short. One that is ASCII is told by a look. Another is asked of the kernel's
     /// filter where it lies. What the filter stops goes by the table where it has few bytes or few code
     /// points of four, and through the kernel from a copy on the stack otherwise. Without the kernel the filter is asked where
-    /// there is NEON, and what it stops, or all, goes by the table.
+    /// there is NEON, and what it stops, or all, goes by the table, which is told where the filter stopped;
+    /// a text with a lead of four bytes among its first sixteen is not asked at all.
     fn few(&self, text: &str) -> [u64; FEW / 64] {
         let (bytes, mut bits) = (text.as_bytes(), [0u64; FEW / 64]);
         if plain(bytes) {
@@ -551,17 +559,31 @@ impl Segmenter {
         }
         // Without the kernel its filter is still to be asked, sixteen bytes a step.
         #[cfg(target_arch = "aarch64")]
-        if self.filter && crate::filter::calm(bytes, &mut bits) {
-            if bytes.len() % 64 != 0 { bits[bytes.len() / 64] &= (1 << (bytes.len() % 64)) - 1; }
-            return bits;
+        if self.filter {
+            // A lead of four bytes among the first sixteen is mostly an emoji, which the filter stops: a
+            // look that costs less than the filter's tables do.
+            if bytes.len() >= 16 && bytes[..16].iter().fold(0, |m, &b| m.max(b)) >= 0xF0 { return self.few_from(text, 16); }
+            match crate::filter::calm(bytes, &mut bits) {
+                Ok(()) => {
+                    if bytes.len() % 64 != 0 { bits[bytes.len() / 64] &= (1 << (bytes.len() % 64)) - 1; }
+                    return bits;
+                }
+                // The table is told where the filter stopped, and does not ask it of those bytes again.
+                Err(at) => return self.few_from(text, at + 16),
+            }
         }
         self.few_walked(text)
     }
 
     /// The bitmap of a short text by the table.
     fn few_walked(&self, text: &str) -> [u64; FEW / 64] {
+        self.few_from(text, 0)
+    }
+
+    /// The same, the filter not asked before the byte `ask`.
+    fn few_from(&self, text: &str, ask: usize) -> [u64; FEW / 64] {
         let (mut room, mut bits) = ([0u64; FEW / 64 + 1], [0u64; FEW / 64]);
-        self.walk(text, &mut room);
+        self.walk_from(text, &mut room, ask);
         bits.copy_from_slice(&room[..FEW / 64]);
         bits
     }

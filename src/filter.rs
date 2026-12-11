@@ -109,18 +109,18 @@ pub(crate) unsafe fn block(_: *const u8) -> Option<u32> {
 }
 
 /// The bitmap of a short text where the filter lets all of it through, which is most short texts that are
-/// not ASCII. False where the filter stops, and then `bounds` are not to be used; nor are the bits past
-/// the text. `bounds` come in zero.
+/// not ASCII. Where it stops, the step it stopped at, and then `bounds` are not to be used; nor are the
+/// bits past the text. `bounds` come in zero.
 #[cfg(target_arch = "aarch64")]
-pub fn calm(text: &[u8], bounds: &mut [u64; crate::pieces::FEW / 64]) -> bool {
+pub fn calm(text: &[u8], bounds: &mut [u64; crate::pieces::FEW / 64]) -> Result<(), usize> {
     assert!(text.len() <= crate::pieces::FEW);
     // A byte before the text and two after it are asked: the text stands among zeros.
     let mut buf = [0u8; 1 + crate::pieces::FEW + 18];
     buf[1..1 + text.len()].copy_from_slice(text);
     for at in (0..text.len()).step_by(16) {
         // SAFETY: the copy has a byte before and eighteen after every sixteen of the text.
-        let Some(starts) = (unsafe { block(buf.as_ptr().add(1 + at)) }) else { return false };
-        bounds[at / 64] |= u64::from(starts) << (at % 64);
+        let starts = unsafe { block(buf.as_ptr().add(1 + at)) };
+        bounds[at / 64] |= u64::from(starts.ok_or(at)?) << (at % 64);
     }
-    true
+    Ok(())
 }
