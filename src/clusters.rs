@@ -127,6 +127,7 @@ impl Machine {
 /// How many bytes at the start of `bytes` are ASCII with no CR among them, as far as whole blocks of 64 tell:
 /// the end of a text shorter than a block is not looked at. Every such byte starts a cluster where the byte
 /// before the first is no CR: a letter does, and a control does but for the LF of a CR LF.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn ascii<I: Isa>(cpu: I, bytes: &[u8]) -> usize {
     let cr = I::U8x64::splat(cpu, b'\r');
@@ -142,9 +143,40 @@ fn ascii<I: Isa>(cpu: I, bytes: &[u8]) -> usize {
 
 /// [`ascii`] by the vectors of this machine. Out of line: the loop of words is not to pay for a call it makes
 /// once a run.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(never)]
 fn ascii_run(bytes: &[u8]) -> usize {
     hakmem::dispatch!(|cpu| ascii(cpu, bytes))
+}
+
+/// The same by NEON, which has no bit a byte to give and is not asked for one: the four vectors of a
+/// block are brought together and asked once whether any byte of them is other, and where is asked
+/// only of the block that ends the run. A vector's bytes narrowed to four bits each are a word, and
+/// the first that is set is the byte.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn ascii_run(bytes: &[u8]) -> usize {
+    use core::arch::aarch64::*;
+    let mut n = 0;
+    for chunk in bytes.chunks_exact(64) {
+        // SAFETY: NEON is of every aarch64 this is compiled for, and the chunk is 64 bytes.
+        unsafe {
+            let other = |k: usize| {
+                let v = vld1q_u8(chunk.as_ptr().add(16 * k));
+                vorrq_u8(v, vceqq_u8(v, vdupq_n_u8(b'\r')))
+            };
+            let o = [other(0), other(1), other(2), other(3)];
+            if vmaxvq_u8(vorrq_u8(vorrq_u8(o[0], o[1]), vorrq_u8(o[2], o[3]))) >= 0x80 {
+                for (k, v) in o.into_iter().enumerate() {
+                    let top = vreinterpretq_u16_u8(vcltzq_s8(vreinterpretq_s8_u8(v)));
+                    let nibbles = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(top)));
+                    if nibbles != 0 { return n + 16 * k + nibbles.trailing_zeros() as usize / 4; }
+                }
+            }
+        }
+        n += 64;
+    }
+    n
 }
 
 /// Whether the bytes are ASCII with no CR among them: every such byte starts a cluster. Eight bytes a step,
