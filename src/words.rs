@@ -371,24 +371,25 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
             let mut classes = low.permute(v).blend(high.permute(v), v.cmp_ge(at(64)));
             classes = classes.blend(at(NO), v.cmp_ge(at(0x80))).blend(at(YET), lead);
             classes = classes.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))));
-            let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
-            // The rows are asked only where a code point has no class yet: not of ASCII, nor of ideographs.
-            if leads[0].0 != 0xFF && classes.cmp_eq(at(YET)).and(v.cmp_ge(at(0xE0))).to_bitmask() != 0 {
-                for (&(x, under), n) in leads.iter().zip(&mut lead_hits) {
-                    let hit = v.cmp_eq(at(x));
-                    classes = classes.blend(under.permute(v1), hit);
-                    *n = hit.to_bitmask().count_ones();
-                }
-            }
-            if classes.cmp_eq(at(YET)).to_bitmask() != 0 {
-                for (r, n) in rows.iter().zip(&mut hits) {
-                    let hit = v.cmp_eq(r.lead).and(v1.cmp_eq(r.next).or(r.two));
-                    classes = classes.blend(r.classes.permute(v2.blend(v1, r.two)), hit);
-                    *n = hit.to_bitmask().count_ones();
-                }
-            }
+            // What is kept is asked only where a code point has no class yet, which is asked once: not of
+            // ASCII, nor of ideographs.
+            let lead_hit = |x: u8| v.cmp_eq(at(x));
+            let row_hit = |r: &Row<I::U8x64>| v.cmp_eq(r.lead).and(v1.cmp_eq(r.next).or(r.two));
             let mut left = classes.cmp_eq(at(YET)).to_bitmask();
+            if left != 0 {
+                if leads[0].0 != 0xFF {
+                    for &(x, under) in &leads { classes = classes.blend(under.permute(v1), lead_hit(x)); }
+                }
+                for r in &rows { classes = classes.blend(r.classes.permute(v2.blend(v1, r.two)), row_hit(r)); }
+                left = classes.cmp_eq(at(YET)).to_bitmask();
+            }
             yet = left;
+            // How much of this chunk each of the kept answered is counted only when one has to go.
+            let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
+            if left != 0 {
+                for (r, n) in rows.iter().zip(&mut hits) { *n = row_hit(r).to_bitmask().count_ones(); }
+                for (&(x, _), n) in leads.iter().zip(&mut lead_hits) { *n = lead_hit(x).to_bitmask().count_ones(); }
+            }
             // The first two rows met that are not kept take the place of the two that this chunk used least.
             let (mut new, mut new_lead) = (0, false);
             while left != 0 {
