@@ -43,19 +43,26 @@ pub(crate) unsafe fn block(p: *const u8) -> Option<u32> {
     unsafe {
         let b = |x: u8| vdupq_n_u8(x);
         let two = |at: usize| [vld1q_u8_x4(BYTES.as_ptr().add(at)), vld1q_u8_x4(BYTES.as_ptr().add(at + 64))];
-        let (g, v, lo, len) = (vld1q_u8_x4(BYTES.as_ptr()), two(64), two(192), two(320));
+        let (g, v) = (vld1q_u8_x4(BYTES.as_ptr()), two(64));
         let (before, v0, v1, v2) = (vld1q_u8(p.sub(1)), vld1q_u8(p), vld1q_u8(p.add(1)), vld1q_u8(p.add(2)));
         // A lead of two bytes is its own key; of three and four the byte after is added.
         let lead = vcltq_u8(v0, b(0xE0));
         let key = vqtbl4q_u8(g, vandq_u8(v0, b(63)));
         let slot = vandq_u8(vbslq_u8(lead, key, vaddq_u8(key, v1)), b(0x7F));
-        let last = vbslq_u8(lead, v1, v2);
         // A lookup of 128: an index past a table of 64 is zero of it.
         let of = |t: &[uint8x16x4_t; 2]| vorrq_u8(vqtbl4q_u8(t[0], slot), vqtbl4q_u8(t[1], vsubq_u8(slot, b(64))));
-        // A byte is zero where a code point may be one the rules look at: the slot is its lead's, and its
-        // last byte is in the slot's interval.
-        let stopped = vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0));
-        if vminvq_u8(stopped) == 0 { return None; }
+        // A byte is zero where the slot is its lead's: only such a code point can be one the rules look
+        // at, and a text of Greek or Russian or Korean has one in a block of twenty. So the intervals are
+        // asked where there is one and not before: a lookup in 64 bytes is what a step is made of, three
+        // in two cycles on a Neoverse-N2, and these are four of the seven.
+        let other = veorq_u8(of(&v), v0);
+        if vminvq_u8(other) == 0 {
+            let (lo, len) = (two(192), two(320));
+            let last = vbslq_u8(lead, v1, v2);
+            // And zero where its last byte is in the slot's interval too.
+            let stopped = vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), other);
+            if vminvq_u8(stopped) == 0 { return None; }
+        }
         let crlf = vandq_u8(vceqq_u8(before, b(13)), vceqq_u8(v0, b(10)));
         let weights = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
         let starts = vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(v0), vdupq_n_s8(-65)), crlf), weights);
