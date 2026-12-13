@@ -61,8 +61,6 @@ pub struct Tables {
     props: Vec<[u8; 64]>,
     /// The filter: a slot's interval of the next byte, its first and its length less one.
     lo: [u8; 128], len: [u8; 128],
-    /// The same for the filter of a machine without the kernel, which tells a few code points by their bytes.
-    narrow_lo: [u8; 128], narrow_len: [u8; 128],
     /// The pictographs of U+2000..2FFF and U+1F000..1FFFF: a block's row, and the rows.
     pict_a: [u8; 128], pict_b: [u8; 128], pict_rows: [u8; 384],
     /// The bytes of ZWJ and of a variation selector, which are told by their bytes.
@@ -96,7 +94,7 @@ fn fit<L: Copy + Ord>(by: &BTreeMap<L, Vec<u8>>) -> (BTreeMap<L, u8>, [Option<(L
 impl Tables {
     /// The tables of the filter, as `src/filter.bin` has them for a machine without the kernel.
     pub fn filter_bytes(&self) -> Vec<u8> {
-        [&self.g[..], &self.v, &self.narrow_lo, &self.narrow_len].concat()
+        [&self.g[..], &self.v, &self.lo, &self.len].concat()
     }
 
     /// From the tables of the classifier, which know every code point's class by name.
@@ -177,35 +175,25 @@ impl Tables {
         // The filter. What a chunk gone the fast way may not have: what sticks, and what needs a partner
         // that the starts do not give. Of a key one interval of the next byte, which may go around the end
         // of the block: on past 0xBF and back at 0x80 after 192 bytes that no later byte is.
-        // Twice: the kernel's own, of every such code point, and those of the filter without the kernel,
-        // which a compare of bytes tells a few code points for, so that the interval need not reach them.
-        let intervals = |narrow: bool| {
-            let mut sets: BTreeMap<(u8, u8), Vec<u8>> = BTreeMap::new();
-            for c in 0x80..0x110000 {
-                let stop = left(c) || matches!(p[c].gcb, "Prepend" | "L" | "V" | "T" | "Regional_Indicator");
-                let told = c < 0x800 && crate::filter::told(0xC0 | (c >> 6) as u8, 0x80 | (c & 63) as u8);
-                assert!(stop || !told, "U+{c:04X} is told by its bytes");
-                if stop && !(narrow && told) {
-                    sets.entry(key(c)).or_default().push((if c < 0x10000 { c & 63 } else { c >> 6 & 63 }) as u8);
-                }
+        let mut sets: BTreeMap<(u8, u8), Vec<u8>> = BTreeMap::new();
+        for c in 0x80..0x110000 {
+            let stop = left(c) || matches!(p[c].gcb, "Prepend" | "L" | "V" | "T" | "Regional_Indicator");
+            // A lead whose interval reaches over what it need not is asked again by the bytes where it stops:
+            // the two runs written down with it are its code points here, all of them and no other.
+            if c < 0x800 { if let Some(real) = crate::filter::real(0xC0 | (c >> 6) as u8, 0x80 | (c & 63) as u8) { assert_eq!(real, stop, "U+{c:04X}"); } }
+            if stop {
+                sets.entry(key(c)).or_default().push((if c < 0x10000 { c & 63 } else { c >> 6 & 63 }) as u8);
             }
-            let (mut lo, mut len) = ([0u8; 128], [0u8; 128]);
-            for (&k, x) in &mut sets {
-                x.dedup();
-                let n = x.len();
-                let gap = (0..n).max_by_key(|&i| (x[(i + 1) % n] + 64 - x[i]) % 64).unwrap();
-                let (first, span) = (x[(gap + 1) % n], (x[gap] + 64 - x[(gap + 1) % n]) % 64);
-                assert_eq!(v[slot(k)], k.0);
-                lo[slot(k)] = 0x80 | first;
-                len[slot(k)] = if first + span < 64 { span } else { span + 192 };
-            }
-            (lo, len)
-        };
-        let ((lo, len), (narrow_lo, narrow_len)) = (intervals(false), intervals(true));
-        // What is left of a lead that has code points told by its bytes is the one run written down with it.
-        for &(lead, _, [first, last]) in &crate::filter::TOLD {
-            let s = slot((lead, 0));
-            assert_eq!((narrow_lo[s], narrow_len[s]), (first, last - first), "the run the interval keeps of {lead:02X}");
+        }
+        let (mut lo, mut len) = ([0u8; 128], [0u8; 128]);
+        for (&k, x) in &mut sets {
+            x.dedup();
+            let n = x.len();
+            let gap = (0..n).max_by_key(|&i| (x[(i + 1) % n] + 64 - x[i]) % 64).unwrap();
+            let (first, span) = (x[(gap + 1) % n], (x[gap] + 64 - x[(gap + 1) % n]) % 64);
+            assert_eq!(v[slot(k)], k.0);
+            lo[slot(k)] = 0x80 | first;
+            len[slot(k)] = if first + span < 64 { span } else { span + 192 };
         }
         // The pictographs of the two pages that have nearly all of them: a row a block of 64, and the rows
         // that differ are few. A block's byte gives its row, the row and three bits of the last byte a byte
@@ -226,7 +214,7 @@ impl Tables {
         assert_eq!(rest, [0xA9, 0xAE, 0x3030, 0x303D, 0x3297, 0x3299], "the pictographs that live elsewhere");
         let bits = |f: &dyn Fn(usize) -> bool| { let mut b = vec![0u8; 0x110000 / 8 + 1]; for c in (0..0x110000).filter(|&c| f(c)) { b[c >> 3] |= 1 << (c & 7); } b };
         Tables {
-            g, v, h, props, lo, len, narrow_lo, narrow_len, pict_a, pict_b, pict_rows, zwj, vs,
+            g, v, h, props, lo, len, pict_a, pict_b, pict_rows, zwj, vs,
             cp_gext: bits(&|c| p[c].gcb == "Extend"), cp_pict: bits(&|c| p[c].pict), cp_ctrl: bits(&|c| c >= 0x80 && p[c].gcb == "Control"),
         }
     }
@@ -544,7 +532,7 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> u64 {
 
 /// The code points the filter stopped, less those of the leads of [`crate::filter::TOLD`] that it stopped
 /// for nothing: of such a lead the code points the rules look at are two runs, written out here, and the
-/// kernel's interval is the one that reaches over both and the Arabic digits or the comma between them.
+/// interval is the one that reaches over both and the Arabic digits or the comma between them.
 /// Asked of a chunk the filter stopped and of no other: a compare more in every chunk costs a text of
 /// English a tenth of its speed, and here it costs a text of Kurdish nothing it had.
 #[inline(always)]

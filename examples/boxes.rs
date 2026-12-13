@@ -55,7 +55,8 @@ fn today(b: [u8; 3]) -> bool {
             key.wrapping_add(b[1])
         } & 0x7F,
     );
-    v[slot] == b[0] && b[2].wrapping_sub(lo[slot]) <= len[slot] || zwj::filter::told(b[0], b[1])
+    // Where the interval stops, a lead that has its runs written down is asked again by the bytes.
+    v[slot] == b[0] && b[2].wrapping_sub(lo[slot]) <= len[slot] && zwj::filter::real(b[0], b[1]).unwrap_or(true)
 }
 
 /// Whether the rules look at a code point: what sticks, and what needs a partner the starts do not give.

@@ -8,15 +8,20 @@
 /// first and its length less one: 64, 128, 128 and 128 bytes.
 pub const BYTES: &[u8; 448] = include_bytes!("filter.bin");
 
-/// What the tables do not say and a compare of bytes does: a lead of two bytes, the first and the last of
-/// the bytes after it that are told so, and the run that is left to the interval. A slot has one interval,
-/// and a code point the rules look at that stands apart from the others of its slot would stretch the
-/// interval over all between them: the Arabic digits and the Arabic comma, which a text of Kurdish or
-/// Persian is full of, for the sake of U+0670 and of U+0600 to U+0605. Found by the example `boxes`,
-/// which says what each is worth. The kernel keeps the long interval and asks again where it stops.
+/// The leads of two bytes whose interval stops more than it need, and the two runs of the byte after that
+/// are the code points the rules look at. A slot has one interval, and a code point that stands apart from
+/// the others of its slot stretches the interval over all between them: the Arabic digits and the Arabic
+/// comma, which a text of Kurdish or Persian is full of, for the sake of U+0670 and of U+0600 to U+0605.
+/// Found by the example `boxes`, which says what each is worth. Asked where the filter stops and nowhere
+/// else: a compare in every step costs a text of Russian a tenth of its speed, with NEON more.
 pub const TOLD: [(u8, [u8; 2], [u8; 2]); 2] = [(0xD8, [0x80, 0x85], [0x90, 0x9A]), (0xD9, [0xB0, 0xB0], [0x8B, 0x9F])];
 
-/// Whether a code point of two bytes is one of [`TOLD`].
+/// Whether a code point of two bytes is one the rules look at, where its lead is one of [`TOLD`].
+pub fn real(lead: u8, next: u8) -> Option<bool> {
+    TOLD.iter().find(|t| t.0 == lead).map(|&(_, a, b)| (a[0]..=a[1]).contains(&next) || (b[0]..=b[1]).contains(&next))
+}
+
+/// Whether a code point of two bytes is of the run that stands apart, the first of the two of [`TOLD`].
 pub fn told(lead: u8, next: u8) -> bool {
     TOLD.iter().any(|&(l, [first, last], _)| lead == l && (first..=last).contains(&next))
 }
@@ -48,9 +53,13 @@ pub(crate) unsafe fn block(p: *const u8) -> Option<u32> {
         // A byte is zero where a code point may be one the rules look at: the slot is its lead's, and its
         // last byte is in the slot's interval.
         let stopped = vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0));
-        // And what is told by its bytes: all ones where a code point is one of those.
-        let told = TOLD.iter().fold(b(0), |m, &(l, [first, end], _)| vorrq_u8(m, vandq_u8(vceqq_u8(v0, b(l)), vcleq_u8(vsubq_u8(v1, b(first)), b(end - first)))));
-        if vminvq_u8(vbicq_u8(stopped, told)) == 0 { return None; }
+        if vminvq_u8(stopped) == 0 {
+            // Stopped: and for something, or for a digit that the interval of an Arabic lead reaches over.
+            // All ones where the lead is such a one and the byte after it is of neither of its runs.
+            let within = |r: [u8; 2]| vcleq_u8(vsubq_u8(v1, b(r[0])), b(r[1] - r[0]));
+            let idle = TOLD.iter().fold(b(0), |m, &(l, x, y)| vorrq_u8(m, vbicq_u8(vceqq_u8(v0, b(l)), vorrq_u8(within(x), within(y)))));
+            if vminvq_u8(vorrq_u8(stopped, idle)) == 0 { return None; }
+        }
         let crlf = vandq_u8(vceqq_u8(before, b(13)), vceqq_u8(v0, b(10)));
         let weights = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
         let starts = vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(v0), vdupq_n_s8(-65)), crlf), weights);
@@ -105,13 +114,14 @@ pub(crate) unsafe fn block(p: *const u8) -> Option<u32> {
         }
         // A byte is zero where a code point may be one the rules look at.
         let stopped = _mm256_or_si256(_mm256_subs_epu8(_mm256_sub_epi8(last, lo), len), _mm256_xor_si256(whose, v0));
-        // And what is told by its bytes: all ones where a code point is one of those, a byte after the
-        // lead being within a run where taking the run's first away leaves it no more than the run's length.
-        let told = TOLD.iter().fold(_mm256_setzero_si256(), |m, &(l, [first, end], _)| {
-            let off = _mm256_sub_epi8(v1, b(first));
-            _mm256_or_si256(m, _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(l)), _mm256_cmpeq_epi8(_mm256_min_epu8(off, b(end - first)), off)))
-        });
-        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_andnot_si256(told, stopped), _mm256_setzero_si256())) != 0 { return None; }
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(stopped, _mm256_setzero_si256())) != 0 {
+            // Stopped: and for something, or for a digit that the interval of an Arabic lead reaches over.
+            // All ones where the lead is such a one and the byte after it is of neither of its runs: a
+            // byte is within a run where taking the run's first away leaves it no more than the run's length.
+            let within = |r: [u8; 2]| { let off = _mm256_sub_epi8(v1, b(r[0])); _mm256_cmpeq_epi8(_mm256_min_epu8(off, b(r[1] - r[0])), off) };
+            let idle = TOLD.iter().fold(_mm256_setzero_si256(), |m, &(l, x, y)| _mm256_or_si256(m, _mm256_andnot_si256(_mm256_or_si256(within(x), within(y)), _mm256_cmpeq_epi8(v0, b(l)))));
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(stopped, idle), _mm256_setzero_si256())) != 0 { return None; }
+        }
         let crlf = _mm256_and_si256(_mm256_cmpeq_epi8(before, b(13)), _mm256_cmpeq_epi8(v0, b(10)));
         Some(_mm256_movemask_epi8(_mm256_andnot_si256(crlf, _mm256_cmpgt_epi8(v0, b(0xBF)))) as u32)
     }
