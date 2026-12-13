@@ -349,6 +349,19 @@ fn after(x: u64, pass: u64, k: &mut Run) -> u64 {
 #[derive(Default)]
 struct Kept { nl: Run, cr: Run, zwj: Run, wseg: Run, letter: Run, hebrew: Run, digit: Run, katakana: Run, joiner: Run, in_word: Run, in_number: Run, in_hebrew: Run, flag: bool }
 
+/// What the first byte of a code point says of its class, for every byte: ASCII its class, a byte inside
+/// a code point none, a lead of three bytes its class where all under it have one, and any other lead
+/// that the class is yet to be looked up.
+static FIRST: [u8; 256] = {
+    let mut t = [NO; 256];
+    let mut x = 0;
+    while x < 256 {
+        if x < 0x80 { t[x] = ASCII_BITS[x]; } else if x >= 0xC0 { t[x] = if x >= 0xE0 && x < 0xF0 { WHOLE[x & 15] } else { YET }; }
+        x += 1;
+    }
+    t
+};
+
 #[inline(always)]
 fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
     let mut k = Kept::default();
@@ -367,10 +380,16 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         let v = if 64 * i + 66 <= bytes.len() {
             let load = |d: usize| I::U8x64::load(cpu, &bytes[64 * i + d..64 * i + d + 64]);
             let (v, v1, v2) = (load(0), load(1), load(2));
-            let lead = v.cmp_ge(at(0xC0));
-            let mut classes = low.permute(v).blend(high.permute(v), v.cmp_ge(at(64)));
-            classes = classes.blend(at(NO), v.cmp_ge(at(0x80))).blend(at(YET), lead);
-            classes = classes.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))));
+            // What a first byte says is a map of the byte. Where the machine has a table that long it is
+            // one lookup; where not, the map is taken apart into what it is made of.
+            let mut classes = if I::U8x64::TABLE256 {
+                v.lut256(&FIRST)
+            } else {
+                let lead = v.cmp_ge(at(0xC0));
+                let classes = low.permute(v).blend(high.permute(v), v.cmp_ge(at(64)));
+                let classes = classes.blend(at(NO), v.cmp_ge(at(0x80))).blend(at(YET), lead);
+                classes.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))))
+            };
             // What is kept is asked only where a code point has no class yet, which is asked once: not of
             // ASCII, nor of ideographs.
             let lead_hit = |x: u8| v.cmp_eq(at(x));
