@@ -1,0 +1,112 @@
+# By hand: what a chunk costs the words kernel on machines this one is not, in cycles from the core's own
+# counter, against two states of hakmem. Both are built on the runner and run turn about, three times
+# each, so the two columns are of one machine in one quarter of an hour; a line is the least of its
+# rounds. Neoverse has the counters. The Mac is a virtual machine and has none: nanoseconds there, and
+# three jobs, which land on different hosts.
+#
+# hakmem is a path dependency until its 0.4 is out: it is checked out beside this repository, where
+# Cargo.toml looks for it, once for each of the two.
+name: cycles
+"on":
+  workflow_dispatch:
+    inputs:
+      before:
+        description: the branch, tag or commit of hakmem to measure against
+        default: main
+        required: true
+        type: string
+      after:
+        description: the branch, tag or commit of hakmem with the change
+        required: true
+        type: string
+permissions: {}
+defaults:
+  run:
+    shell: bash
+    working-directory: zwj
+jobs:
+  cycles:
+    name: ${{ matrix.runner }} ${{ matrix.run }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+        - macos-15
+        run: [1, 2, 3]
+        include:
+        - runner: ubuntu-24.04-arm
+          run: 1
+        - runner: ubuntu-latest
+          run: 1
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        path: zwj
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+      with:
+        toolchain: nightly
+    - run: bash fetch-corpus.sh
+    - run: |
+        { lscpu 2>/dev/null | grep -E '^(Architecture|Model name|Vendor ID)' || sysctl -n machdep.cpu.brand_string; } > cpu.txt
+        cat cpu.txt
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: mightsleep/hakmem
+        ref: ${{ inputs.before }}
+        path: hakmem
+        persist-credentials: false
+    - env:
+        RUSTFLAGS: -C target-cpu=native
+      run: cargo build --release --example cycles && cp target/release/examples/cycles before
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: mightsleep/hakmem
+        ref: ${{ inputs.after }}
+        path: hakmem
+        persist-credentials: false
+    - env:
+        RUSTFLAGS: -C target-cpu=native
+      run: cargo build --release --example cycles && cp target/release/examples/cycles after
+    # The counters of one's own thread in user mode are behind this on Linux.
+    - if: runner.os == 'Linux'
+      run: sudo sysctl kernel.perf_event_paranoid=2
+    - run: |
+        for round in 1 2 3; do
+          echo "round $round"
+          for which in before after; do LABEL=$which ./$which corpus/*.txt >> all.csv; done
+        done
+    # The least of the rounds, the two states side by side, and what the change is worth.
+    - env:
+        RUNNER: ${{ matrix.runner }}
+      run: |
+        {
+          echo "## $RUNNER"
+          echo
+          echo '```'
+          cat cpu.txt
+          echo '```'
+          echo
+          echo "| text | way | cycles before | after | instructions before | after | ns before | after | after / before |"
+          echo "|---|---|---|---|---|---|---|---|---|"
+          sort -t, -k2,3 -s all.csv | awk -F, '
+            { k = $2 "," $3; if (!(k in seen)) { seen[k] = 1; order[++n] = k }
+              for (i = 4; i <= 7; i++) { j = $1 SUBSEP k SUBSEP i; if (!(j in least) || $i < least[j]) least[j] = $i } }
+            END { for (m = 1; m <= n; m++) { k = order[m]; split(k, p, ",")
+              c = least["before" SUBSEP k SUBSEP 4] > 0 ? 4 : 7
+              printf "| %s | %s | %s | %s | %s | %s | %s | %s | %.2f |\n", p[1], p[2],
+                least["before" SUBSEP k SUBSEP 4], least["after" SUBSEP k SUBSEP 4],
+                least["before" SUBSEP k SUBSEP 6], least["after" SUBSEP k SUBSEP 6],
+                least["before" SUBSEP k SUBSEP 7], least["after" SUBSEP k SUBSEP 7],
+                least["after" SUBSEP k SUBSEP c] / least["before" SUBSEP k SUBSEP c] } }' | tee table.md
+        } >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ format('cycles-{0}-{1}', matrix.runner, matrix.run) }}
+        path: |
+          zwj/all.csv
+          zwj/table.md
+          zwj/cpu.txt
