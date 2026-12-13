@@ -57,6 +57,10 @@ jobs:
     - env:
         RUSTFLAGS: -C target-cpu=native
       run: cargo run --release --example bench -- corpus/*.txt > bench.md
+    # The words: against ICU4X and two more, and the way every machine goes beside the one this one has.
+    - env:
+        RUSTFLAGS: -C target-cpu=native
+      run: cargo run --release --example words -- corpus/*.txt > words.md
     - env:
         RUNNER: ${{ matrix.runner }}
       run: |
@@ -67,10 +71,15 @@ jobs:
           grep -v -E '^(Flags|Features)' cpu.txt
           echo '```'
           cat bench.md
+          echo
+          echo "### words"
+          echo
+          cat words.md
         } >> "$GITHUB_STEP_SUMMARY"
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: ${{ format('bench-{0}', matrix.runner) }}
         path: |
           zwj/bench.md
+          zwj/words.md
           zwj/cpu.txt

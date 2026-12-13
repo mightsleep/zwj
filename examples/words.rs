@@ -23,13 +23,15 @@ fn best(f: &mut dyn FnMut() -> usize) -> (f64, usize) {
 
 fn main() {
     let (rules, auto) = (WordSegmenter::new_for_non_complex_scripts(Default::default()), WordSegmenter::new_auto(Default::default()));
-    println!("| text | zwj | zwj, words only | ICU4X rules | ICU4X | unicode-segmentation | bstr | pieces: zwj | ICU4X rules | words: zwj | ICU4X rules | only zwj | only ICU4X |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("| text | zwj | zwj, the way every machine goes | zwj, words only | ICU4X rules | ICU4X | unicode-segmentation | bstr | pieces: zwj | ICU4X rules | words: zwj | ICU4X rules | only zwj | only ICU4X |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for f in std::env::args().skip(1) {
         let text = std::fs::read_to_string(&f).unwrap();
         let text = &text[..text.floor_char_boundary(1 << 20)];
         let name = std::path::Path::new(&f).file_stem().unwrap().to_string_lossy().into_owned();
-        let ways: [&mut dyn FnMut() -> usize; 6] = [
+        let ways: [&mut dyn FnMut() -> usize; 7] = [
             &mut || zwj::words(black_box(text)).len(),
+            // The same as the first where the machine has no shorter way: every machine but one with AVX-512.
+            &mut || zwj::words_portable(black_box(text)).len(),
             // Their bytes, as their count is known without a walk.
             &mut || zwj::words(black_box(text)).tokens().map(|t| t.len()).sum(),
             &mut || rules.segment_str(black_box(text)).count(),
