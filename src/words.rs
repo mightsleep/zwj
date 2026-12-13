@@ -344,10 +344,10 @@ fn after(x: u64, pass: u64, k: &mut Run) -> u64 {
     (t | s) & !pass
 }
 
-/// What a chunk hands the next: a run for every addition, whether the text starts here, and whether the
-/// last code point that counts is the first of a pair of regional indicators.
+/// What a chunk hands the next: a run for every addition, the masks of the tied pairs for their last three
+/// bytes, and whether the last code point that counts is the first of a pair of regional indicators.
 #[derive(Default)]
-struct Kept { nl: Run, cr: Run, zwj: Run, wseg: Run, letter: Run, hebrew: Run, digit: Run, katakana: Run, joiner: Run, in_word: Run, in_number: Run, in_hebrew: Run, flag: bool }
+struct Kept { nl: Run, tied: [u64; 4], letter: Run, hebrew: Run, digit: Run, katakana: Run, joiner: Run, in_word: Run, in_number: Run, in_hebrew: Run, flag: bool }
 
 #[inline(always)]
 fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
@@ -471,7 +471,12 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         }
         // What stands right before, passed over or not: CR LF, a ZWJ and a pictograph, two spaces.
         let pict = b & (l & !a | x);
-        let tied = after(cr, later, &mut k.cr) & lf | after(zwj, later, &mut k.zwj) & pict | after(wseg, later, &mut k.wseg) & wseg;
+        // What a pair is tied by has a length that is known: CR is a byte, ZWJ three, a space one or three.
+        // So the one right before is a shift away, and nothing is added.
+        let [cr_, zwj_, wseg_, later_] = core::mem::replace(&mut k.tied, [cr, zwj, wseg, later]);
+        let back = |now: u64, was: u64, by: u32| now << by | was >> (64 - by);
+        let wide_space = back(wseg, wseg_, 3) & back(later, later_, 2) & back(later, later_, 1);
+        let tied = back(cr, cr_, 1) & lf | back(zwj, zwj_, 3) & pict | (back(wseg, wseg_, 1) | wide_space) & wseg;
         bits[i] = !pass & !tied & (line | nl | !glued);
         // A piece is a word by what it starts with.
         like[i] = bits[i] & (plain | katakana | joiner | other_letter);
