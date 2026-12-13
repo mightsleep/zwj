@@ -1,15 +1,27 @@
 # By hand: what a chunk costs the words kernel on machines this one is not, in cycles from the core's own
-# counter, against two states of hakmem. Both are built on the runner and run turn about, three times
-# each, so the two columns are of one machine in one quarter of an hour; a line is the least of its
-# rounds. Neoverse has the counters. The Mac is a virtual machine and has none: nanoseconds there, and
+# counter, in two states: of this repository, of hakmem, or of both. Both are built on the runner and run
+# turn about, three times each, so the two columns are of one machine in one quarter of an hour; a line
+# is the least of its rounds. A runner is not the same machine from one run to the next, which is why the
+# two states are in one. Neoverse has the counters. The Mac is a virtual machine and has none: nanoseconds there, and
 # three jobs, which land on different hosts.
 #
-# hakmem is a path dependency until its 0.4 is out: it is checked out beside this repository, where
-# Cargo.toml looks for it, once for each of the two.
+# hakmem is a path dependency until its 0.4 is out: each state has it checked out beside its own copy of
+# this repository, where Cargo.toml looks for it. The corpus and the table are of the ref the workflow
+# is run from.
 name: cycles
 "on":
   workflow_dispatch:
     inputs:
+      zwj_before:
+        description: the branch, tag or commit of zwj to measure against
+        default: main
+        required: true
+        type: string
+      zwj_after:
+        description: the branch, tag or commit of zwj with the change; empty is the ref this is run from
+        default: ""
+        required: false
+        type: string
       before:
         description: the branch, tag or commit of hakmem to measure against
         default: main
@@ -17,6 +29,7 @@ name: cycles
         type: string
       after:
         description: the branch, tag or commit of hakmem with the change
+        default: main
         required: true
         type: string
 permissions: {}
@@ -55,22 +68,34 @@ jobs:
         cat cpu.txt
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        ref: ${{ inputs.zwj_before }}
+        path: before/zwj
+        persist-credentials: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
         repository: mightsleep/hakmem
         ref: ${{ inputs.before }}
-        path: hakmem
+        path: before/hakmem
         persist-credentials: false
     - env:
         RUSTFLAGS: -C target-cpu=native
-      run: cargo build --release --example cycles && cp target/release/examples/cycles before
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target-before
+      run: cargo build --release --example cycles --manifest-path ../before/zwj/Cargo.toml && cp "$CARGO_TARGET_DIR/release/examples/cycles" before
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.zwj_after }}
+        path: after/zwj
+        persist-credentials: false
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: mightsleep/hakmem
         ref: ${{ inputs.after }}
-        path: hakmem
+        path: after/hakmem
         persist-credentials: false
     - env:
         RUSTFLAGS: -C target-cpu=native
-      run: cargo build --release --example cycles && cp target/release/examples/cycles after
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target-after
+      run: cargo build --release --example cycles --manifest-path ../after/zwj/Cargo.toml && cp "$CARGO_TARGET_DIR/release/examples/cycles" after
     # The counters of one's own thread in user mode are behind this on Linux.
     - if: runner.os == 'Linux'
       run: sudo sysctl kernel.perf_event_paranoid=2
