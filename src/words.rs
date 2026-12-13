@@ -376,10 +376,12 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
             let lead_hit = |x: u8| v.cmp_eq(at(x));
             let row_hit = |r: &Row<I::U8x64>| v.cmp_eq(r.lead).and(v1.cmp_eq(r.next).or(r.two));
             let mut left = classes.cmp_eq(at(YET)).to_bitmask();
+            if left != 0 && leads[0].0 != 0xFF {
+                for &(x, under) in &leads { classes = classes.blend(under.permute(v1), lead_hit(x)); }
+                // Where the leads said it all, as in Hangul, the rows are not asked.
+                left = classes.cmp_eq(at(YET)).to_bitmask();
+            }
             if left != 0 {
-                if leads[0].0 != 0xFF {
-                    for &(x, under) in &leads { classes = classes.blend(under.permute(v1), lead_hit(x)); }
-                }
                 for r in &rows { classes = classes.blend(r.classes.permute(v2.blend(v1, r.two)), row_hit(r)); }
                 left = classes.cmp_eq(at(YET)).to_bitmask();
             }
