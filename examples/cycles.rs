@@ -68,9 +68,17 @@ fn main() {
         let text = &text[..text.floor_char_boundary(1 << 20)];
         let name = std::path::Path::new(&f).file_stem().unwrap().to_string_lossy().into_owned();
         let chunks = text.len().div_ceil(64) as f64;
-        let ways: [(&str, fn(&str) -> usize); 2] =
-            [("words", |t| zwj::words(t).len()), ("every machine", |t| zwj::words_portable(t).len())];
-        let mut seen = [const { Vec::new() }; 2];
+        let ways: [(&str, fn(&str) -> usize); 8] = [
+            ("1 loads", |t| zwj::words_cut::<1>(t) as usize),
+            ("2 classes of ASCII and whole leads", |t| zwj::words_cut::<2>(t) as usize),
+            ("3 classes of the rest", |t| zwj::words_cut::<3>(t) as usize),
+            ("4 eight masks", |t| zwj::words_cut::<4>(t) as usize),
+            ("5 lines and what is passed over", |t| zwj::words_cut::<5>(t) as usize),
+            ("6 the one before and the glue", |t| zwj::words_cut::<6>(t) as usize),
+            ("7 the signs between", |t| zwj::words_cut::<7>(t) as usize),
+            ("8 whole", |t| zwj::words_portable(t).len()),
+        ];
+        let mut seen = [const { Vec::new() }; 8];
         for _ in 0..ROUNDS {
             for (k, (_, way)) in ways.iter().enumerate() {
                 let (c, t) = (counters.read(), Instant::now());

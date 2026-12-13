@@ -45,15 +45,24 @@ pub fn words(text: &str) -> Words<'_> {
         unsafe { wide::starts(text.as_bytes(), &mut bits, &mut like) };
         return Words { pieces: Pieces::from_bits(text, bits), like };
     }
-    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits, &mut like));
+    hakmem::dispatch!(|cpu| starts::<_, 0>(cpu, text.as_bytes(), &mut bits, &mut like));
     Words { pieces: Pieces::from_bits(text, bits), like }
 }
 
 /// [`words`] the way every machine can go, for the tests of a machine that has a shorter one.
+/// The portable kernel cut after one of its stages, for what each costs: not the words of anything.
+#[doc(hidden)]
+pub fn words_cut<const CUT: u8>(text: &str) -> u64 {
+    let n = text.len().div_ceil(64);
+    let (mut bits, mut like) = (vec![0u64; n], vec![0u64; n]);
+    hakmem::dispatch!(|cpu| starts::<_, CUT>(cpu, text.as_bytes(), &mut bits, &mut like));
+    bits.iter().fold(0, |a, b| a ^ b)
+}
+
 #[doc(hidden)]
 pub fn words_portable(text: &str) -> Words<'_> {
     let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
-    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits, &mut like));
+    hakmem::dispatch!(|cpu| starts::<_, 0>(cpu, text.as_bytes(), &mut bits, &mut like));
     Words { pieces: Pieces::from_bits(text, bits), like }
 }
 
@@ -350,7 +359,7 @@ fn after(x: u64, pass: u64, k: &mut Run) -> u64 {
 struct Kept { nl: Run, cr: Run, zwj: Run, wseg: Run, letter: Run, hebrew: Run, digit: Run, katakana: Run, joiner: Run, in_word: Run, in_number: Run, in_hebrew: Run, flag: bool }
 
 #[inline(always)]
-fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
+fn starts<I: Isa, const CUT: u8>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
     let mut k = Kept::default();
     // The text starts a line.
     let mut first = 1u64;
@@ -367,10 +376,12 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         let v = if 64 * i + 66 <= bytes.len() {
             let load = |d: usize| I::U8x64::load(cpu, &bytes[64 * i + d..64 * i + d + 64]);
             let (v, v1, v2) = (load(0), load(1), load(2));
+            if CUT == 1 { bits[i] = v.to_bitmask() ^ v1.to_bitmask() ^ v2.to_bitmask(); continue; }
             let lead = v.cmp_ge(at(0xC0));
             let mut classes = low.permute(v).blend(high.permute(v), v.cmp_ge(at(64)));
             classes = classes.blend(at(NO), v.cmp_ge(at(0x80))).blend(at(YET), lead);
             classes = classes.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))));
+            if CUT == 2 { bits[i] = classes.to_bitmask() ^ classes.cmp_eq(at(YET)).to_bitmask() ^ v1.to_bitmask() ^ v2.to_bitmask(); continue; }
             let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
             // The rows are asked only where a code point has no class yet: not of ASCII, nor of ideographs.
             if leads[0].0 != 0xFF && classes.cmp_eq(at(YET)).and(v.cmp_ge(at(0xE0))).to_bitmask() != 0 {
@@ -426,9 +437,11 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
             }
             I::U8x64::load(cpu, &classes)
         };
+        if CUT == 3 { bits[i] = v.to_bitmask() ^ v.cmp_eq(at(YET)).to_bitmask() ^ yet ^ one.iter().fold(0, |a, b| a ^ b); continue; }
         // A mask a bit of the classes; what was looked up one by one has its bits beside.
         let bit = |k: u32| v.and(at(1 << k)).cmp_eq(at(1 << k)).to_bitmask() & !yet | one[k as usize];
         let (l, d, o, n, s, a, b, x) = (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7));
+        if CUT == 4 { bits[i] = l ^ d ^ o ^ n ^ s ^ a ^ b ^ x; continue; }
         let later = x & !a & !b;
         let (cr, lf, nl) = (n & a, n & b, n);
         // What is passed over, but for what starts a line: that is a code point as any other, of no class.
@@ -437,6 +450,7 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         let (zwj, wseg) = (o & a, other & a & !b);
         let over = o & !line;
         let pass = later | over;
+        if CUT == 5 { bits[i] = l ^ d ^ s ^ a ^ b ^ pass ^ line; continue; }
         let (letter, hebrew, other_letter) = (l & !(a & b), l & a & !b, l & a & b);
         let (digit, katakana, joiner) = (d & !s, other & b & !a, other & a & b);
         // Of a sign, what it may stand between: letters, digits, an apostrophe both, a quote Hebrew ones.
@@ -447,6 +461,7 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         // A run of what words are made of, cut between Katakana and a letter or a digit.
         let (plain, plain_) = (letter | digit, letter_ | digit_);
         let mut glued = (plain_ | katakana_ | joiner_) & (plain | katakana | joiner) & !(katakana_ & plain) & !(plain_ & katakana);
+        if CUT == 6 { bits[i] = glued ^ pass ^ line ^ s ^ hebrew_ ^ other_letter; continue; }
         // A sign between two of a kind: no boundary after it, here, and none before it, which is said
         // once the one after it is seen. A Hebrew letter keeps an apostrophe whatever is after.
         let in_word = after(for_letters & letter_, pass, &mut k.in_word) & letter;
@@ -454,6 +469,7 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         let in_hebrew = after(dq & hebrew_, pass, &mut k.in_hebrew) & hebrew;
         let between = in_word | in_number | in_hebrew;
         glued |= between | hebrew_ & sq;
+        if CUT == 7 { bits[i] = glued ^ pass ^ line ^ other_letter ^ x; continue; }
         // Regional indicators go by twos from where their run begins. Seldom: one by one.
         let flags = x & a & !b;
         if flags != 0 || k.flag {

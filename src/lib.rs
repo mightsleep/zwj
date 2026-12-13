@@ -59,6 +59,8 @@ pub use pieces::{Indices, Iter, Pieces};
 pub use words::{Tokens, Words, words};
 #[doc(hidden)]
 pub use words::words_portable;
+#[doc(hidden)]
+pub use words::words_cut;
 
 /// The version of Unicode the tables are of.
 pub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);
