@@ -18,6 +18,9 @@
 //! tables of sixteen, which is what `pshufb` and `tbl` read in one go. With 3 or 2 the high part is the bits
 //! above the low three or two, and the two parts share a bit or two. Only the bytes as they are are tried.
 //!
+//! With `--intervals N` no box is looked for: the filter of today is kept, a key with its one interval, and
+//! `N` runs are looked for that a compare of bytes would tell, so that an interval need not reach them.
+//!
 //! With `--told N` the boxes are let off `N` runs of code points, which a few compares of bytes tell
 //! instead, as the kernel tells Hangul and the flags: the runs whose going makes the boxes cheapest.
 use std::collections::HashMap;
@@ -52,7 +55,7 @@ fn today(b: [u8; 3]) -> bool {
             key.wrapping_add(b[1])
         } & 0x7F,
     );
-    v[slot] == b[0] && b[2].wrapping_sub(lo[slot]) <= len[slot]
+    v[slot] == b[0] && b[2].wrapping_sub(lo[slot]) <= len[slot] || zwj::filter::told(b[0], b[1])
 }
 
 /// Whether the rules look at a code point: what sticks, and what needs a partner the starts do not give.
@@ -554,6 +557,132 @@ fn runs(cells: &Cells) -> Vec<Vec<usize>> {
     runs
 }
 
+/// The least arc of the 64 places, around the end and on from the start if need be, that has all of `set`:
+/// the interval the filter of today keeps of a key, which leaves out the widest gap.
+fn arc(set: u64) -> u64 {
+    if set == 0 {
+        return 0;
+    }
+    let at: Vec<u32> = bits(set).map(|x| x as u32).collect();
+    let gap = |i: usize| (at[(i + 1) % at.len()] + 64 - at[i]) % 64;
+    let widest = (0..at.len()).max_by_key(|&i| gap(i)).expect("a place");
+    let (first, span) = (at[(widest + 1) % at.len()], (64 - gap(widest)) % 64);
+    (0..=span).fold(0, |m, d| m | 1 << ((first + d) % 64))
+}
+
+/// The filter of today with runs told by their bytes, the runs looked for: a key keeps one interval of the
+/// last byte, and a run of its code points at an end of the interval is taken out and told by a compare,
+/// where that lets the interval shrink off code points the texts have. One run a round, the one that
+/// takes most false stops away.
+fn intervals(cells: &Cells, texts: &[Text], base: &[[f64; 2]], now: &[bool], rounds: usize, floor: f64) {
+    struct Key {
+        stops: u64,
+        told: u64,
+        cost: [f64; 64],
+        cell: [u32; 64],
+    }
+    let mut keys: HashMap<(u8, u8), Key> = HashMap::new();
+    for (k, b) in cells.bytes.iter().enumerate() {
+        let key = keys.entry((b[0], if b[0] < 0xE0 { 0 } else { b[1] })).or_insert(Key {
+            stops: 0,
+            told: 0,
+            cost: [0.0; 64],
+            cell: [u32::MAX; 64],
+        });
+        let x = usize::from(b[2] & 63);
+        key.cell[x] = k as u32;
+        if cells.stop[k] {
+            key.stops |= 1 << x;
+            // What the library tells by its bytes already.
+            if zwj::filter::told(b[0], b[1]) {
+                key.told |= 1 << x;
+            }
+        } else {
+            key.cost[x] = f64::from(cells.weight[k]) + if cells.floor[k] { floor } else { 0.0 };
+        }
+    }
+    let paid = |key: &Key, told: u64| bits(arc(key.stops & !told)).map(|x| key.cost[x]).sum::<f64>();
+    let hit = |keys: &HashMap<(u8, u8), Key>| {
+        let mut hit = vec![false; cells.bytes.len()];
+        for key in keys.values() {
+            for x in bits(arc(key.stops & !key.told) | key.told) {
+                if key.cell[x] != u32::MAX {
+                    hit[key.cell[x] as usize] = true;
+                }
+            }
+        }
+        hit
+    };
+    // The intervals as read here are the filter's own, or what follows says nothing of it.
+    assert!(hit(&keys) == now, "the intervals of today are not the arcs");
+    let total = |keys: &HashMap<(u8, u8), Key>| keys.values().map(|k| paid(k, k.told)).sum::<f64>();
+    println!("The intervals of today cost {:.5}.\n", total(&keys));
+    println!("| told by its bytes | code points | cost then | texts a point better of 64 | worse |\n|---|---|---|---|---|");
+    for _ in 0..rounds {
+        let mut best: (f64, (u8, u8), u64) = (1e-12, (0, 0), 0);
+        for (&name, key) in &keys {
+            let left = key.stops & !key.told;
+            let inside = arc(left);
+            if left == 0 || inside == !0 {
+                continue;
+            }
+            // The run at each end of the arc: from the place after the gap up, and from the place before it down.
+            let first = (0..64).find(|&x| inside >> x & 1 == 1 && inside >> ((x + 63) % 64) & 1 == 0).expect("an arc has an end");
+            let last = (0..64).find(|&x| inside >> x & 1 == 1 && inside >> ((x + 1) % 64) & 1 == 0).expect("an arc has an end");
+            for (from, step) in [(first, 1), (last, 63)] {
+                let (mut run, mut x) = (0u64, from);
+                while left >> x & 1 == 1 && run >> x & 1 == 0 {
+                    run |= 1 << x;
+                    x = (x + step) % 64;
+                }
+                let gain = paid(key, key.told) - paid(key, key.told | run);
+                // Of two runs that take as much away, the one of fewer code points: the compare tells it as well.
+                let same = (gain - best.0).abs() < 1e-12 && run.count_ones() < best.2.count_ones();
+                if gain > best.0 + 1e-12 || same {
+                    best = (gain, name, run);
+                }
+            }
+        }
+        let (_, name, run) = best;
+        if run == 0 {
+            break;
+        }
+        let key = keys.get_mut(&name).expect("the key was found");
+        key.told |= run;
+        let ends: Vec<[u8; 3]> = bits(run).map(|x| cells.bytes[key.cell[x] as usize]).collect();
+        let point = |b: [u8; 3]| {
+            let (l, n, t) = (u32::from(b[0]), u32::from(b[1] & 63), u32::from(b[2] & 63));
+            match b[0] {
+                ..0xE0 => format!("U+{:04X}", (l & 31) << 6 | t),
+                0xE0..0xF0 => format!("U+{:04X}", (l & 15) << 12 | n << 6 | t),
+                _ => format!("U+{:04X}..", (l & 7) << 18 | n << 12 | t << 6),
+            }
+        };
+        let now_hit = hit(&keys);
+        let moved = |sign: f64| {
+            texts.iter().zip(base).filter(|(t, b)| sign * 100.0 * (t.through(&now_hit, 64) - b[1]) >= 1.0).count()
+        };
+        println!(
+            "| {:02X} {:02X} {:02X} to {:02X} {:02X} {:02X} | {} to {}, {} | {:.5} | {} | {} |",
+            ends[0][0], ends[0][1], ends[0][2],
+            ends[ends.len() - 1][0], ends[ends.len() - 1][1], ends[ends.len() - 1][2],
+            point(ends[0]), point(ends[ends.len() - 1]), ends.len(),
+            total(&keys), moved(1.0), moved(-1.0)
+        );
+    }
+    let hit = hit(&keys);
+    println!("\n| text | false stops in 1000, today | then | through of 64, today | then |\n|---|---|---|---|---|");
+    for (t, b) in texts.iter().zip(base) {
+        let then = t.through(&hit, 64);
+        if (then - b[1]).abs() >= 0.001 {
+            println!(
+                "| {} | {:.2} | {:.2} | {:.1} % | {:.1} % |",
+                t.name, t.falses(now, &cells.stop), t.falses(&hit, &cells.stop), 100.0 * b[1], 100.0 * then
+            );
+        }
+    }
+}
+
 /// What was found: the indices, as places in the family, and the boxes.
 #[derive(Clone)]
 struct Found {
@@ -570,6 +699,7 @@ struct Options {
     threads: usize,
     tries: usize,
     told: usize,
+    intervals: usize,
     nibbles: Option<u8>,
     files: Vec<String>,
 }
@@ -584,6 +714,7 @@ fn options() -> Options {
         threads,
         tries: 16,
         told: 0,
+        intervals: 0,
         nibbles: None,
         files: Vec::new(),
     };
@@ -603,6 +734,9 @@ fn options() -> Options {
             }
             "--threads" => o.threads = value("--threads").parse().expect("--threads: a number"),
             "--tries" => o.tries = value("--tries").parse().expect("--tries: a number"),
+            "--intervals" => {
+                o.intervals = value("--intervals").parse().expect("--intervals: a number")
+            }
             "--told" => o.told = value("--told").parse().expect("--told: a number"),
             "--nibbles" => {
                 o.nibbles = Some(value("--nibbles").parse().expect("--nibbles: a shift"))
@@ -672,6 +806,11 @@ fn main() {
                 .all(|(&n, &was)| 100.0 * (was - t.through(hit, n)) <= o.tolerance)
         })
     };
+
+    if o.intervals > 0 {
+        intervals(&cells, &texts, &base, &now, o.intervals, o.floor);
+        return;
+    }
 
     let fam = family(&cells);
     let plain = |of: u8| {
