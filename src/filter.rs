@@ -13,7 +13,9 @@ pub const BYTES: &[u8; 448] = include_bytes!("filter.bin");
 /// the others of its slot stretches the interval over all between them: the Arabic digits and the Arabic
 /// comma, which a text of Kurdish or Persian is full of, for the sake of U+0670 and of U+0600 to U+0605.
 /// Found by the example `boxes`, which says what each is worth. Asked where the filter stops and nowhere
-/// else: a compare in every step costs a text of Russian a tenth of its speed, with NEON more.
+/// else, and with NEON not at all: there a compare in every step cost a text of Korean a seventh of its
+/// speed, and one where the filter stops a quarter, on a Neoverse-N2, which has as many registers as the
+/// tables fill.
 pub const TOLD: [(u8, [u8; 2], [u8; 2]); 2] = [(0xD8, [0x80, 0x85], [0x90, 0x9A]), (0xD9, [0xB0, 0xB0], [0x8B, 0x9F])];
 
 /// Whether a code point of two bytes is one the rules look at, where its lead is one of [`TOLD`].
@@ -53,13 +55,7 @@ pub(crate) unsafe fn block(p: *const u8) -> Option<u32> {
         // A byte is zero where a code point may be one the rules look at: the slot is its lead's, and its
         // last byte is in the slot's interval.
         let stopped = vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0));
-        if vminvq_u8(stopped) == 0 {
-            // Stopped: and for something, or for a digit that the interval of an Arabic lead reaches over.
-            // All ones where the lead is such a one and the byte after it is of neither of its runs.
-            let within = |r: [u8; 2]| vcleq_u8(vsubq_u8(v1, b(r[0])), b(r[1] - r[0]));
-            let idle = TOLD.iter().fold(b(0), |m, &(l, x, y)| vorrq_u8(m, vbicq_u8(vceqq_u8(v0, b(l)), vorrq_u8(within(x), within(y)))));
-            if vminvq_u8(vorrq_u8(stopped, idle)) == 0 { return None; }
-        }
+        if vminvq_u8(stopped) == 0 { return None; }
         let crlf = vandq_u8(vceqq_u8(before, b(13)), vceqq_u8(v0, b(10)));
         let weights = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
         let starts = vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(v0), vdupq_n_s8(-65)), crlf), weights);
