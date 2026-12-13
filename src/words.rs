@@ -15,8 +15,15 @@
 //! ASCII a class is a matter of the last byte once the bytes before it are known, a row of 64 classes; a
 //! text keeps to a few rows, a script has two or three, and the four it used last are kept: a code point
 //! of one of them is looked up with the rest, by its last byte. A lead of three bytes whose 4096 code
-//! points are all of a class, ideographs or Hangul, needs no row. What is left is looked up one by one,
-//! and its row kept for the next chunk.
+//! points are all of a class, ideographs or Hangul, needs no row; and where the 64 under a lead and the
+//! byte after it are of one class, the rest of Hangul and the kana, two leads are kept with the classes
+//! under them. What is left is looked up one by one, and its row kept for the next chunk.
+//!
+//! With AVX-512 and GFNI the masks of a chunk are not asked a class at a time. A table says eight things
+//! of a class, a bit each; the bits of 64 classes are turned on their side, eight bytes by a matrix and
+//! the bytes by a shuffle, and each of the eight is a 64-bit lane of one register. The lanes are laid so
+//! that a rule stays in its lane, what the one before is over what this one must be, and all the
+//! additions of a step are one.
 
 use crate::classify::WORDS;
 use crate::pieces::Pieces;
@@ -31,6 +38,20 @@ use hakmem::isa::Isa;
 /// assert!(words.iter().eq(["Don't", " ", "pay", " ", "3.50", ",", " ", "o\u{308}k", "?"]));
 /// ```
 pub fn words(text: &str) -> Words<'_> {
+    let mut bits = vec![0u64; text.len().div_ceil(64)];
+    #[cfg(target_arch = "x86_64")]
+    if wide::fits() {
+        // SAFETY: the machine has what the kernel is written for.
+        unsafe { wide::starts(text.as_bytes(), &mut bits) };
+        return Pieces::from_bits(text, bits);
+    }
+    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits));
+    Pieces::from_bits(text, bits)
+}
+
+/// [`words`] the way every machine can go, for the tests of a machine that has a shorter one.
+#[doc(hidden)]
+pub fn words_portable(text: &str) -> Words<'_> {
     let mut bits = vec![0u64; text.len().div_ceil(64)];
     hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits));
     Pieces::from_bits(text, bits)
@@ -82,18 +103,37 @@ const ASCII: [u8; 128] = {
     t
 };
 
-/// By the low four bits of a lead of three bytes, the class of all its 4096 code points, where they have one.
-const WHOLE: [u8; 16] = {
-    let mut t = [PENDING; 16];
-    let mut lead = 0;
+/// By the low four bits of a lead of three bytes and the low six of the byte after it: the class all 64
+/// code points under the two have, or `mixed` where they are not of one.
+const fn under(mixed: u8) -> [[u8; 64]; 16] {
+    let mut t = [[mixed; 64]; 16];
+    let mut block = 0;
+    while block < 1024 {
+        let (c, mut o, mut same) = ((block as u32) << 6, 1, true);
+        while o < 64 { same &= class(c + o) == class(c); o += 1; }
+        // A space is told from a space by the bytes it has: of those no 64 are alike.
+        assert!(!same || class(c) != WSEG);
+        if same { t[block >> 6][block & 63] = class(c); }
+        block += 1;
+    }
+    t
+}
+
+/// By the low four bits of a lead of three bytes, the class of all its 4096 code points, where they have
+/// one: ideographs, and most of Hangul.
+const fn whole(mixed: u8) -> [u8; 16] {
+    let (under, mut t, mut lead) = (under(mixed), [mixed; 16], 0);
     while lead < 16 {
-        let (first, mut c, mut same) = (class(lead << 12), lead << 12, true);
-        while c < (lead + 1) << 12 { same &= class(c) == first; c += 1; }
-        if same { t[lead as usize] = first; }
+        let (mut next, mut same) = (1, under[lead][0] != mixed);
+        while next < 64 { same &= under[lead][next] == under[lead][0]; next += 1; }
+        if same { t[lead] = under[lead][0]; }
         lead += 1;
     }
     t
-};
+}
+
+static UNDER: [[u8; 64]; 16] = under(PENDING);
+const WHOLE: [u8; 16] = whole(PENDING);
 
 /// A row kept: the lead its code points have and, of three bytes, the byte after it; and its 64 classes.
 #[derive(Clone, Copy)]
@@ -142,6 +182,9 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64]) {
     let (low, high) = (I::U8x64::load(cpu, &ASCII[..64]), I::U8x64::load(cpu, &ASCII[64..]));
     // No byte of a text is 0xFF: a row that no code point has.
     let mut rows = [Row { lead: at(0xFF), next: at(0), two: at(0), classes: at(0) }; 4];
+    // And two leads of three bytes kept, each with the classes under it by the byte after: Hangul past its
+    // whole leads, the kana.
+    let mut leads = [(0xFFu8, at(PENDING)); 2];
     for i in 0..bits.len() {
         // The classes of what was looked up one by one, a bit a code point.
         let mut one = [0u64; 21];
@@ -152,21 +195,39 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64]) {
             let mut classes = low.permute(v).blend(high.permute(v), v.cmp_ge(at(64)));
             classes = classes.blend(at(NONE), v.cmp_ge(at(0x80))).blend(at(PENDING), lead);
             classes = classes.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))));
-            let mut hits = [0u32; 4];
-            for (r, n) in rows.iter().zip(&mut hits) {
-                let hit = v.cmp_eq(r.lead).and(v1.cmp_eq(r.next).or(r.two));
-                classes = classes.blend(r.classes.permute(v2.blend(v1, r.two)), hit);
-                *n = hit.to_bitmask().count_ones();
+            let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
+            // The rows are asked only where a code point has no class yet: not of ASCII, nor of ideographs.
+            if leads[0].0 != 0xFF && classes.cmp_eq(at(PENDING)).and(v.cmp_ge(at(0xE0))).to_bitmask() != 0 {
+                for (&(x, under), n) in leads.iter().zip(&mut lead_hits) {
+                    let hit = v.cmp_eq(at(x));
+                    classes = classes.blend(under.permute(v1), hit);
+                    *n = hit.to_bitmask().count_ones();
+                }
+            }
+            if classes.cmp_eq(at(PENDING)).to_bitmask() != 0 {
+                for (r, n) in rows.iter().zip(&mut hits) {
+                    let hit = v.cmp_eq(r.lead).and(v1.cmp_eq(r.next).or(r.two));
+                    classes = classes.blend(r.classes.permute(v2.blend(v1, r.two)), hit);
+                    *n = hit.to_bitmask().count_ones();
+                }
             }
             let mut left = classes.cmp_eq(at(PENDING)).to_bitmask();
             // The first two rows met that are not kept take the place of the two that this chunk used least.
-            let mut new = 0;
+            let (mut new, mut new_lead) = (0, false);
             while left != 0 {
                 let p = 64 * i + left.trailing_zeros() as usize;
                 let bit = left & left.wrapping_neg();
                 left ^= bit;
                 one[class_at(bytes, p) as usize] |= bit;
                 let (x, y) = (bytes[p], bytes[p + 1]);
+                // A code point whose 64 are of one class is its lead's to say, whatever its last byte.
+                if x & 0xF0 == 0xE0 && UNDER[x as usize & 15][y as usize & 63] != PENDING {
+                    if !new_lead && leads.iter().all(|l| l.0 != x) {
+                        leads[(lead_hits[1] < lead_hits[0]) as usize] = (x, I::U8x64::load(cpu, &UNDER[x as usize & 15]));
+                        new_lead = true;
+                    }
+                    continue;
+                }
                 if new == 2 || x >= 0xF0 { continue; }
                 let (block, next, two) = if x < 0xE0 { (x as usize & 0x1F, 0, 0xFF) } else { ((x as usize & 0x0F) << 6 | y as usize & 0x3F, y, 0) };
                 let known = |r: &Row<I::U8x64>| r.lead == at(x) && (two != 0 || r.next == at(y));
@@ -241,6 +302,219 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64]) {
             }
             bits[q / 64] &= !(1 << (q % 64));
             b &= b - 1;
+        }
+    }
+}
+
+/// The same over AVX-512 with GFNI: the classes of a chunk are turned into masks eight at a time, each
+/// mask a 64-bit lane of one register, and the additions of a rule are one addition over the lanes.
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use super::*;
+    use core::arch::x86_64::*;
+
+    const NONE_W: u8 = 21;
+    const PENDING_W: u8 = 22;
+    /// A space of three bytes: what is tied to the one before is found by the bytes that one has.
+    const WSEG_W: u8 = 23;
+
+    /// By a class, eight things said of it, a bit each.
+    const fn table(f: [&[u8]; 8]) -> [u8; 64] {
+        let (mut t, mut b) = ([0u8; 64], 0);
+        while b < 8 {
+            let mut i = 0;
+            while i < f[b].len() { t[f[b][i] as usize] |= 1 << b; i += 1; }
+            b += 1;
+        }
+        t
+    }
+    const PLAIN: &[u8] = &[HEBREW, ALETTER, ALETTER_PICT, NUMERIC];
+    const WORD: &[u8] = &[HEBREW, ALETTER, ALETTER_PICT, NUMERIC, KATAKANA, EXTEND_NUM_LET];
+    const LETTER: &[u8] = &[HEBREW, ALETTER, ALETTER_PICT];
+    const SPACE: &[u8] = &[WSEG, WSEG_W];
+    // What the one before is, and under it, lane by lane, what this one must be for the two to say something.
+    static X: [u8; 64] = table([PLAIN, &[KATAKANA], &[EXTEND_NUM_LET], WORD, LETTER, &[HEBREW], &[NUMERIC], &[HEBREW]]);
+    static Y: [u8; 64] = table([PLAIN, &[KATAKANA], WORD, &[EXTEND_NUM_LET], &[MID_LETTER, MID_NUM_LET, SQ], &[DQ], &[MID_NUM, MID_NUM_LET, SQ], &[SQ]]);
+    // What is asked one by one, and what is tied to the one right before: lanes 3 to 6 over one another.
+    static Z: [u8; 64] = table([&[NONE_W], &[CR, LF, NEWLINE], &[EXTEND, ZWJ, FORMAT], &[CR], &[ZWJ], &[WSEG], &[WSEG_W], &[RI]]);
+    static W: [u8; 64] = table([&[], &[], &[], &[LF], &[PICT, ALETTER_PICT], SPACE, SPACE, &[]]);
+    /// The lanes of a sign between two of a kind.
+    const SIGNS: __mmask8 = 0x70;
+
+    static ROWS: [u8; WORDS.len() - 2 * BLOCKS] = {
+        let mut t = [0; WORDS.len() - 2 * BLOCKS];
+        let mut i = 0;
+        while i < t.len() { t[i] = if WORDS[2 * BLOCKS + i] == WSEG { WSEG_W } else { WORDS[2 * BLOCKS + i] }; i += 1; }
+        t
+    };
+    static UNDER_W: [[u8; 64]; 16] = under(PENDING_W);
+    const WHOLE_W: [u8; 16] = whole(PENDING_W);
+
+    /// The class of the code point past ASCII that starts at byte `p`.
+    #[inline(always)]
+    fn class_w(b: &[u8], p: usize) -> u8 {
+        let k = class_at(b, p);
+        if k == WSEG { WSEG_W } else { k }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Row { lead: u8, next: u8, two: bool, classes: __m512i }
+
+    /// Whether the machine has what this is written for.
+    pub(super) fn fits() -> bool {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vbmi")
+            && is_x86_feature_detected!("gfni")
+            && is_x86_feature_detected!("bmi2")
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni,bmi1,bmi2,popcnt,lzcnt")]
+    pub(super) fn starts(bytes: &[u8], bits: &mut [u64]) {
+        // SAFETY: every load below is of 64 bytes that are there.
+        let load = |a: &[u8]| { assert!(a.len() >= 64); unsafe { _mm512_loadu_si512(a.as_ptr().cast()) } };
+        let at = |c: u8| _mm512_set1_epi8(c as i8);
+        let (low, high) = (load(&ASCII[..64]), load(&ASCII[64..]));
+        let whole = load(&core::array::from_fn::<u8, 64, _>(|i| WHOLE_W[i % 16]));
+        let (tx, ty, tz, tw) = (load(&X), load(&Y), load(&Z), load(&W));
+        // The eight bytes of a lane turned over, as the instruction reads its matrix from the top; and the
+        // byte that takes bit `i` of each as its own, for byte `i`.
+        let (mut rev, mut gather) = ([0u8; 64], [0u8; 64]);
+        for i in 0..64 { (rev[i], gather[i]) = (i as u8 ^ 7, (8 * (i % 8) + i / 8) as u8); }
+        let (rev, gather, pick) = (load(&rev), load(&gather), _mm512_set1_epi64(0x8040_2010_0804_0201u64 as i64));
+        let planes = |c: __m512i, t: __m512i| _mm512_permutexvar_epi8(gather, _mm512_gf2p8affine_epi64_epi8::<0>(pick, _mm512_permutexvar_epi8(c, t)));
+        let shifts = _mm512_setr_epi64(0, 0, 0, 1, 3, 1, 3, 0);
+        let back = _mm512_sub_epi64(_mm512_set1_epi64(64), shifts);
+        let one = _mm512_set1_epi64(1);
+
+        let mut rows = [Row { lead: 0xFF, next: 0, two: false, classes: _mm512_setzero_si512() }; 4];
+        let mut leads = [(0xFFu8, _mm512_setzero_si512()); 2];
+        let (mut k1, mut k2, mut was) = (_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512());
+        let (mut knl, mut first, mut flag) = (Run::default(), 1u64, false);
+        for i in 0..bits.len() {
+            let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
+            let mut left = 0u64;
+            let c = if 64 * i + 66 <= bytes.len() {
+                let (v, v1, v2) = (load(&bytes[64 * i..]), load(&bytes[64 * i + 1..]), load(&bytes[64 * i + 2..]));
+                let lead = _mm512_cmpge_epu8_mask(v, at(0xC0));
+                let mut c = _mm512_permutex2var_epi8(low, v, high);
+                c = _mm512_mask_mov_epi8(c, _mm512_movepi8_mask(v) as __mmask64, at(NONE_W));
+                c = _mm512_mask_mov_epi8(c, lead, at(PENDING_W));
+                let three = _mm512_cmpeq_epi8_mask(_mm512_and_si512(v, at(0xF0)), at(0xE0));
+                c = _mm512_mask_shuffle_epi8(c, three, whole, _mm512_and_si512(v, at(0x0F)));
+                // The rows are asked only where a code point has no class yet: not of ASCII, nor of ideographs.
+                if leads[0].0 != 0xFF && _mm512_mask_cmpeq_epi8_mask(three, c, at(PENDING_W)) != 0 {
+                    for (&(x, under), n) in leads.iter().zip(&mut lead_hits) {
+                        let hit = _mm512_cmpeq_epi8_mask(v, at(x));
+                        c = _mm512_mask_permutexvar_epi8(c, hit, v1, under);
+                        *n = hit.count_ones();
+                    }
+                }
+                if _mm512_cmpeq_epi8_mask(c, at(PENDING_W)) != 0 {
+                    for (r, n) in rows.iter().zip(&mut hits) {
+                        let two: __mmask64 = if r.two { !0 } else { 0 };
+                        let hit = _mm512_cmpeq_epi8_mask(v, at(r.lead)) & (_mm512_cmpeq_epi8_mask(v1, at(r.next)) | two);
+                        c = _mm512_mask_permutexvar_epi8(c, hit, _mm512_mask_blend_epi8(two, v2, v1), r.classes);
+                        *n = hit.count_ones();
+                    }
+                    left = _mm512_cmpeq_epi8_mask(c, at(PENDING_W));
+                }
+                c
+            } else {
+                let mut classes = [NONE_W; 64];
+                for (j, &x) in bytes[64 * i..].iter().enumerate().take(64) {
+                    if x < 0x80 { classes[j] = ASCII[x as usize]; } else if x >= 0xC0 { classes[j] = class_w(bytes, 64 * i + j); }
+                }
+                load(&classes)
+            };
+            let c = _mm512_permutexvar_epi8(rev, c);
+            let (mut x, mut y, mut z, mut w) = (planes(c, tx), planes(c, ty), planes(c, tz), planes(c, tw));
+            // What no row kept has: one by one, a bit into every lane that says something of its class.
+            let (mut new, mut new_lead) = (0, false);
+            while left != 0 {
+                let p = 64 * i + left.trailing_zeros() as usize;
+                let bit = _mm512_set1_epi64((left & left.wrapping_neg()) as i64);
+                left &= left - 1;
+                let k = class_w(bytes, p) as usize;
+                x = _mm512_mask_or_epi64(x, X[k], x, bit);
+                y = _mm512_mask_or_epi64(y, Y[k], y, bit);
+                z = _mm512_mask_or_epi64(z, Z[k], z, bit);
+                w = _mm512_mask_or_epi64(w, W[k], w, bit);
+                let (lead, next) = (bytes[p], bytes[p + 1]);
+                // A code point whose 64 are of one class is its lead's to say, whatever its last byte.
+                if lead & 0xF0 == 0xE0 && UNDER_W[lead as usize & 15][next as usize & 63] != PENDING_W {
+                    if !new_lead && leads.iter().all(|l| l.0 != lead) {
+                        leads[(lead_hits[1] < lead_hits[0]) as usize] = (lead, load(&UNDER_W[lead as usize & 15]));
+                        new_lead = true;
+                    }
+                    continue;
+                }
+                if new == 2 || lead >= 0xF0 { continue; }
+                let (block, next, two) = if lead < 0xE0 { (lead as usize & 0x1F, 0, true) } else { ((lead as usize & 0x0F) << 6 | next as usize & 0x3F, next, false) };
+                if rows.iter().any(|r| r.lead == lead && (two || r.next == next)) { continue; }
+                let row = WORDS[2 * block] as usize | (WORDS[2 * block + 1] as usize) << 8;
+                let k = (0..4).min_by_key(|&k| hits[k]).unwrap();
+                hits[k] = u32::MAX;
+                rows[k] = Row { lead, next, two, classes: load(&ROWS[64 * row..]) };
+                new += 1;
+            }
+
+            let mut zs = [0u64; 8];
+            // SAFETY: eight words to eight words.
+            unsafe { _mm512_storeu_si512(zs.as_mut_ptr().cast(), z) };
+            let (later, nl, over) = (zs[0], zs[1], zs[2]);
+            // What is passed over, but for what starts a line: that is a code point as any other, of no class.
+            let line = after(nl, later, &mut knl) | core::mem::take(&mut first);
+            let pass = later | over & !line;
+            let pv = _mm512_set1_epi64(pass as i64);
+            // The one before that counts, of every lane at once: as `after`, the carry kept a lane each.
+            let before = |x: __m512i, k: &mut __m512i| {
+                let t = _mm512_or_si512(_mm512_slli_epi64::<1>(x), *k);
+                let s = _mm512_add_epi64(pv, _mm512_and_si512(t, pv));
+                let top = _mm512_srli_epi64::<63>(x);
+                *k = _mm512_mask_or_epi64(top, _mm512_cmplt_epu64_mask(s, pv), top, one);
+                _mm512_andnot_si512(pv, _mm512_or_si512(t, s))
+            };
+            // Two of a kind glued, and a sign after one of its kind; then the sign with one of its kind after.
+            let r = _mm512_and_si512(before(x, &mut k1), y);
+            let b = _mm512_and_si512(before(r, &mut k2), x);
+            let glued = _mm512_mask_blend_epi64(SIGNS, r, b);
+            // What stands right before, by the bytes it has: CR LF, a ZWJ and a pictograph, two spaces.
+            let tied = _mm512_and_si512(_mm512_or_si512(_mm512_sllv_epi64(z, shifts), _mm512_srlv_epi64(was, back)), w);
+            was = z;
+            // Regional indicators go by twos from where their run begins. Seldom: one by one.
+            let mut pairs = 0u64;
+            if zs[7] != 0 || flag {
+                let mut m = !pass;
+                while m != 0 {
+                    let bit = m & m.wrapping_neg();
+                    let second = zs[7] & bit != 0 && flag;
+                    if second { pairs |= bit; }
+                    flag = zs[7] & bit != 0 && !second;
+                    m ^= bit;
+                }
+            }
+            let free = !(line | nl);
+            let none = _mm512_reduce_or_epi64(_mm512_or_si512(_mm512_and_si512(glued, _mm512_set1_epi64(free as i64)), tied)) as u64;
+            bits[i] = !(pass | none | pairs & free);
+            // The boundary before the sign between two of a kind: the sign is the last before here that counts.
+            if _mm512_mask_test_epi64_mask(SIGNS, b, b) != 0 {
+                let mut bs = [0u64; 8];
+                // SAFETY: eight words to eight words.
+                unsafe { _mm512_storeu_si512(bs.as_mut_ptr().cast(), b) };
+                let mut m = bs[4] | bs[5] | bs[6];
+                while m != 0 {
+                    let mut q = 64 * i + m.trailing_zeros() as usize;
+                    loop {
+                        q -= 1;
+                        while bytes[q] & 0xC0 == 0x80 { q -= 1; }
+                        if !matches!(class_at(bytes, q), EXTEND | ZWJ | FORMAT) { break; }
+                    }
+                    bits[q / 64] &= !(1 << (q % 64));
+                    m &= m - 1;
+                }
+            }
         }
     }
 }

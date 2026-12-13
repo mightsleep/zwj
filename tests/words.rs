@@ -96,6 +96,7 @@ fn the_test_file_of_the_ucd() {
         }
         assert_eq!(m.starts(&text), want, "the machine: {l}");
         assert_eq!(zwj::words(&text).offsets().collect::<Vec<_>>(), want, "{l}");
+        assert_eq!(zwj::words_portable(&text).offsets().collect::<Vec<_>>(), want, "{l}");
         lines += 1;
     }
     assert!(lines > 1000);
@@ -106,6 +107,8 @@ const POOL: &[char] = &[
     'a', 'Z', 'é', 'क', '\u{10400}', 'א', 'ב', '1', '7', '\u{661}', 'ア', 'ヵ', '_', '\u{202F}', '\'', '"', '.', '\u{2019}', ':', '\u{B7}', ',', ';', '\u{66C}',
     ' ', ' ', '\u{2003}', '\r', '\n', '\u{85}', '\u{2028}', '\u{B}', '\u{301}', '\u{20DD}', '\u{1F3FB}', '\u{200D}', '\u{AD}', '\u{2060}', '\u{1F1E6}', '\u{1F1FF}',
     '!', '中', '\u{1F600}', '\u{A9}', '\u{2139}', 'あ', '\u{E33}',
+    // Hangul under its four leads, one of them shared with Yi, and a letter beside the kana.
+    '가', '한', '힣', '둘', '서', '\u{A000}', '\u{31F0}',
 ];
 
 #[test]
@@ -119,6 +122,7 @@ fn texts_by_chance_have_the_words_of_the_machine() {
         let len = if round % 3 == 0 { next(8) } else { next(200) };
         let text: String = (0..len).map(|_| few[next(few.len())]).collect();
         assert_eq!(zwj::words(&text).offsets().collect::<Vec<_>>(), m.starts(&text), "{text:?}");
+        assert_eq!(zwj::words_portable(&text).offsets().collect::<Vec<_>>(), m.starts(&text), "{text:?}");
     }
 }
 
@@ -128,10 +132,13 @@ fn the_corpus_has_the_words_of_the_machine() {
     for f in std::fs::read_dir("corpus").into_iter().flatten().map(|e| e.unwrap().path()) {
         let text = std::fs::read_to_string(&f).unwrap();
         let text = &text[..text.floor_char_boundary(200_000)];
-        let (got, want) = (zwj::words(text).offsets().collect::<Vec<_>>(), m.starts(text));
-        if let Some(k) = (0..got.len().max(want.len())).find(|&k| got.get(k) != want.get(k)) {
-            let at = *got.get(k).or(want.get(k)).unwrap();
-            panic!("{}: word {k} at byte {at}: {:?}", f.display(), &text[text.floor_char_boundary(at.saturating_sub(12))..text.ceil_char_boundary((at + 12).min(text.len()))]);
+        let want = m.starts(text);
+        for got in [zwj::words(text), zwj::words_portable(text)] {
+            let got = got.offsets().collect::<Vec<_>>();
+            if let Some(k) = (0..got.len().max(want.len())).find(|&k| got.get(k) != want.get(k)) {
+                let at = *got.get(k).or(want.get(k)).unwrap();
+                panic!("{}: word {k} at byte {at}: {:?}", f.display(), &text[text.floor_char_boundary(at.saturating_sub(12))..text.ceil_char_boundary((at + 12).min(text.len()))]);
+            }
         }
     }
 }

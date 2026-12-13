@@ -57,6 +57,8 @@ pub use clusters::{Clusters, Segmenter, clusters};
 pub use lines::{Lines, lines};
 pub use pieces::{Indices, Iter, Pieces};
 pub use words::{Words, words};
+#[doc(hidden)]
+pub use words::words_portable;
 
 /// The version of Unicode the tables are of.
 pub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);
