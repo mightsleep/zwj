@@ -138,7 +138,7 @@ pub fn table_bytes(p: &[Sym]) -> Vec<u8> {
 
 /// The classes of the word boundaries, a class id its place here: the values of Word_Break, and after
 /// them the two that are a pictograph too, which a ZWJ before one asks.
-pub const WBS: [&str; 21] = ["Other", "CR", "LF", "Newline", "Extend", "ZWJ", "Format", "Regional_Indicator", "Katakana", "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter", "MidNum", "Numeric", "ExtendNumLet", "WSegSpace", "Other pictograph", "ALetter pictograph"];
+pub const WBS: [&str; 22] = ["Other", "CR", "LF", "Newline", "Extend", "ZWJ", "Format", "Regional_Indicator", "Katakana", "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter", "MidNum", "Numeric", "ExtendNumLet", "WSegSpace", "Other pictograph", "ALetter pictograph", "Other_Letter"];
 
 /// The class of every code point for the word boundaries.
 pub fn word_classes() -> Vec<u8> {
@@ -147,6 +147,9 @@ pub fn word_classes() -> Vec<u8> {
     ranges("ucd/emoji-data.txt", |a, b, p| if p[0] == "Extended_Pictographic" { for c in a..=b {
         class[c as usize] = match WBS[class[c as usize] as usize] { "Other" => 19, "ALetter" => 20, x => panic!("a pictograph that is {x}") };
     } });
+    // A letter the rules of words give no class, an ideograph, a kana, a Thai letter: a class of its own, to
+    // tell the pieces that are words from those between them. The rules take it for none.
+    ranges("ucd/DerivedCoreProperties.txt", |a, b, p| if p[0] == "Alphabetic" { for c in a..=b { if class[c as usize] == 0 { class[c as usize] = 21; } } });
     class
 }
 

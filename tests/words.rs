@@ -73,6 +73,14 @@ impl Machine {
         }
         out.into_iter().filter(|x| x.1).map(|x| x.0).collect()
     }
+
+    /// The pieces of a text that are words: those that start with what a word is made of.
+    fn tokens<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        let starts = self.starts(text);
+        let like = ["ALetter", "Hebrew_Letter", "ALetter pictograph", "Numeric", "Katakana", "ExtendNumLet", "Other_Letter"];
+        let piece = |k: usize| &text[starts[k]..starts.get(k + 1).copied().unwrap_or(text.len())];
+        (0..starts.len()).map(piece).filter(|p| self.is(p.chars().next().map(|c| self.class[c as usize]), &like)).collect()
+    }
 }
 
 #[test]
@@ -123,6 +131,8 @@ fn texts_by_chance_have_the_words_of_the_machine() {
         let text: String = (0..len).map(|_| few[next(few.len())]).collect();
         assert_eq!(zwj::words(&text).offsets().collect::<Vec<_>>(), m.starts(&text), "{text:?}");
         assert_eq!(zwj::words_portable(&text).offsets().collect::<Vec<_>>(), m.starts(&text), "{text:?}");
+        assert_eq!(zwj::words(&text).tokens().collect::<Vec<_>>(), m.tokens(&text), "{text:?}");
+        assert_eq!(zwj::words_portable(&text).tokens().collect::<Vec<_>>(), m.tokens(&text), "{text:?}");
     }
 }
 
@@ -134,6 +144,7 @@ fn the_corpus_has_the_words_of_the_machine() {
         let text = &text[..text.floor_char_boundary(200_000)];
         let want = m.starts(text);
         for got in [zwj::words(text), zwj::words_portable(text)] {
+            assert!(got.tokens().eq(m.tokens(text)), "{}: the pieces that are words", f.display());
             let got = got.offsets().collect::<Vec<_>>();
             if let Some(k) = (0..got.len().max(want.len())).find(|&k| got.get(k) != want.get(k)) {
                 let at = *got.get(k).or(want.get(k)).unwrap();

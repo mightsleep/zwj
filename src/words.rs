@@ -38,27 +38,97 @@ use hakmem::isa::Isa;
 /// assert!(words.iter().eq(["Don't", " ", "pay", " ", "3.50", ",", " ", "o\u{308}k", "?"]));
 /// ```
 pub fn words(text: &str) -> Words<'_> {
-    let mut bits = vec![0u64; text.len().div_ceil(64)];
+    let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
     #[cfg(target_arch = "x86_64")]
     if wide::fits() {
         // SAFETY: the machine has what the kernel is written for.
-        unsafe { wide::starts(text.as_bytes(), &mut bits) };
-        return Pieces::from_bits(text, bits);
+        unsafe { wide::starts(text.as_bytes(), &mut bits, &mut like) };
+        return Words { pieces: Pieces::from_bits(text, bits), like };
     }
-    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits));
-    Pieces::from_bits(text, bits)
+    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits, &mut like));
+    Words { pieces: Pieces::from_bits(text, bits), like }
 }
 
 /// [`words`] the way every machine can go, for the tests of a machine that has a shorter one.
 #[doc(hidden)]
 pub fn words_portable(text: &str) -> Words<'_> {
-    let mut bits = vec![0u64; text.len().div_ceil(64)];
-    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits));
-    Pieces::from_bits(text, bits)
+    let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
+    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits, &mut like));
+    Words { pieces: Pieces::from_bits(text, bits), like }
 }
 
-/// A text and where its words start.
-pub type Words<'a> = Pieces<'a>;
+/// A text and where its words start: the pieces between the word boundaries, all of them, the spaces and
+/// the signs between words too. It is read as [`Pieces`] are. Of the pieces, those that start with a
+/// letter or a digit are the words one searches for: [`tokens`](Self::tokens).
+#[derive(Debug)]
+pub struct Words<'a> {
+    pieces: Pieces<'a>,
+    /// A bit where a piece starts that is a word.
+    like: Vec<u64>,
+}
+
+impl<'a> core::ops::Deref for Words<'a> {
+    type Target = Pieces<'a>;
+    fn deref(&self) -> &Pieces<'a> {
+        &self.pieces
+    }
+}
+
+impl<'a> Words<'a> {
+    /// The pieces that are words: those that start with a letter, a digit or an underscore, an ideograph
+    /// or a kana among the letters. What is between them, spaces, signs, pictographs, is left out.
+    ///
+    /// ```
+    /// let words = zwj::words("Don't pay 3.50, ok?");
+    /// assert!(words.tokens().eq(["Don't", "pay", "3.50", "ok"]));
+    /// ```
+    pub fn tokens(&self) -> Tokens<'_, 'a> {
+        Tokens { words: self, word: 0, left: self.like.first().copied().unwrap_or(0) }
+    }
+
+    /// Whether the piece that starts at byte `at` is a word. False where no piece starts.
+    pub fn is_word(&self, at: usize) -> bool {
+        self.like.get(at / 64).is_some_and(|w| w >> (at % 64) & 1 == 1)
+    }
+
+    /// The bitmap of the words: bit `i % 64` of word `i / 64` is set where a piece starts at byte `i` that
+    /// is a word. A subset of [`bits`](Pieces::bits).
+    pub fn word_bits(&self) -> &[u64] {
+        &self.like
+    }
+}
+
+/// The pieces of a text that are words, from first to last: [`Words::tokens`].
+#[derive(Debug, Clone)]
+pub struct Tokens<'w, 'a> {
+    words: &'w Words<'a>,
+    word: usize,
+    left: u64,
+}
+
+impl<'a> Iterator for Tokens<'_, 'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        while self.left == 0 {
+            self.word += 1;
+            self.left = *self.words.like.get(self.word)?;
+        }
+        let (bit, bits, text) = (self.left.trailing_zeros() as usize, self.words.pieces.bits(), self.words.pieces.text());
+        self.left &= self.left - 1;
+        // Where the piece ends: the next start, in this word of the bitmap or in one after it.
+        let mut w = self.word;
+        let mut rest = bits[w] >> bit >> 1 << bit << 1;
+        while rest == 0 && w + 1 < bits.len() {
+            w += 1;
+            rest = bits[w];
+        }
+        let end = if rest == 0 { text.len() } else { 64 * w + rest.trailing_zeros() as usize };
+        Some(&text[64 * self.word + bit..end])
+    }
+}
+
+impl core::iter::FusedIterator for Tokens<'_, '_> {}
 
 // The classes, as `ucd::WBS` numbers them.
 const CR: u8 = 1;
@@ -81,8 +151,8 @@ const EXTEND_NUM_LET: u8 = 17;
 const WSEG: u8 = 18;
 const PICT: u8 = 19;
 const ALETTER_PICT: u8 = 20;
-/// No class: a byte that starts no code point, or is past the text.
-const NONE: u8 = 0xFF;
+/// A letter of no class in the rules: it only says that its piece is a word.
+const OTHER_LETTER: u8 = 21;
 /// A class not known yet: a code point of a row that is not kept.
 const PENDING: u8 = 0xFE;
 
@@ -132,8 +202,56 @@ const fn whole(mixed: u8) -> [u8; 16] {
     t
 }
 
-static UNDER: [[u8; 64]; 16] = under(PENDING);
-const WHOLE: [u8; 16] = whole(PENDING);
+// A class as eight bits, for the way that asks its masks with compares: eight masks of a chunk then say
+// every class the rules ask. A letter, a digit, what is passed over, a line end, a sign; two bits that tell
+// the classes of each of those apart, and of a sign say what it may stand between; and one for what is
+// none of them.
+const L: u8 = 1;
+const D: u8 = 2;
+const V: u8 = 4;
+const N: u8 = 8;
+const S: u8 = 16;
+const A: u8 = 32;
+const B: u8 = 64;
+const X: u8 = 128;
+/// The bits of a class, by its number.
+const BITS: [u8; 22] = {
+    let mut t = [0; 22];
+    let of: [(u8, u8); 21] = [
+        (CR, N | A), (LF, N | B), (NEWLINE, N), (EXTEND, V), (ZWJ, V | A), (FORMAT, V), (RI, X | A), (PICT, X | B),
+        (ALETTER, L), (HEBREW, L | A), (ALETTER_PICT, L | B), (NUMERIC, D), (KATAKANA, B), (EXTEND_NUM_LET, A | B), (WSEG, A),
+        (OTHER_LETTER, L | A | B),
+        (DQ, S), (MID_LETTER, S | A), (MID_NUM, S | B), (MID_NUM_LET, S | A | B), (SQ, S | A | B | D),
+    ];
+    let mut i = 0;
+    while i < of.len() { t[of[i].0 as usize] = of[i].1; i += 1; }
+    t
+};
+/// The bits of no class: a byte that starts no code point, or is past the text.
+const NO: u8 = X;
+/// The bits of a class not known yet.
+const YET: u8 = X | A | B;
+
+/// A table of classes as a table of their bits.
+const fn bits<const K: usize>(t: [u8; K]) -> [u8; K] {
+    let (mut o, mut i) = ([YET; K], 0);
+    while i < K { if t[i] != PENDING { o[i] = BITS[t[i] as usize]; } i += 1; }
+    o
+}
+
+static ASCII_BITS: [u8; 128] = bits(ASCII);
+const WHOLE: [u8; 16] = bits(whole(PENDING));
+static UNDER: [[u8; 64]; 16] = {
+    let (under, mut t, mut lead) = (under(PENDING), [[0; 64]; 16], 0);
+    while lead < 16 { t[lead] = bits(under[lead]); lead += 1; }
+    t
+};
+/// The rows of the table, of bits.
+static ROWS: [u8; WORDS.len() - 2 * BLOCKS] = {
+    let (mut t, mut i) = ([0; WORDS.len() - 2 * BLOCKS], 0);
+    while i < t.len() { t[i] = BITS[WORDS[2 * BLOCKS + i] as usize]; i += 1; }
+    t
+};
 
 /// A row kept: the lead its code points have and, of three bytes, the byte after it; and its 64 classes.
 #[derive(Clone, Copy)]
@@ -174,54 +292,56 @@ fn after(x: u64, pass: u64, k: &mut Run) -> u64 {
 struct Kept { nl: Run, cr: Run, zwj: Run, wseg: Run, letter: Run, hebrew: Run, digit: Run, katakana: Run, joiner: Run, in_word: Run, in_number: Run, in_hebrew: Run, flag: bool }
 
 #[inline(always)]
-fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64]) {
+fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
     let mut k = Kept::default();
     // The text starts a line.
     let mut first = 1u64;
     let at = |c: u8| I::U8x64::splat(cpu, c);
-    let (low, high) = (I::U8x64::load(cpu, &ASCII[..64]), I::U8x64::load(cpu, &ASCII[64..]));
+    let (low, high) = (I::U8x64::load(cpu, &ASCII_BITS[..64]), I::U8x64::load(cpu, &ASCII_BITS[64..]));
     // No byte of a text is 0xFF: a row that no code point has.
     let mut rows = [Row { lead: at(0xFF), next: at(0), two: at(0), classes: at(0) }; 4];
     // And two leads of three bytes kept, each with the classes under it by the byte after: Hangul past its
     // whole leads, the kana.
-    let mut leads = [(0xFFu8, at(PENDING)); 2];
+    let mut leads = [(0xFFu8, at(YET)); 2];
     for i in 0..bits.len() {
         // The classes of what was looked up one by one, a bit a code point.
-        let mut one = [0u64; 21];
+        let (mut one, mut yet) = ([0u64; 8], 0u64);
         let v = if 64 * i + 66 <= bytes.len() {
             let load = |d: usize| I::U8x64::load(cpu, &bytes[64 * i + d..64 * i + d + 64]);
             let (v, v1, v2) = (load(0), load(1), load(2));
             let lead = v.cmp_ge(at(0xC0));
             let mut classes = low.permute(v).blend(high.permute(v), v.cmp_ge(at(64)));
-            classes = classes.blend(at(NONE), v.cmp_ge(at(0x80))).blend(at(PENDING), lead);
+            classes = classes.blend(at(NO), v.cmp_ge(at(0x80))).blend(at(YET), lead);
             classes = classes.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))));
             let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
             // The rows are asked only where a code point has no class yet: not of ASCII, nor of ideographs.
-            if leads[0].0 != 0xFF && classes.cmp_eq(at(PENDING)).and(v.cmp_ge(at(0xE0))).to_bitmask() != 0 {
+            if leads[0].0 != 0xFF && classes.cmp_eq(at(YET)).and(v.cmp_ge(at(0xE0))).to_bitmask() != 0 {
                 for (&(x, under), n) in leads.iter().zip(&mut lead_hits) {
                     let hit = v.cmp_eq(at(x));
                     classes = classes.blend(under.permute(v1), hit);
                     *n = hit.to_bitmask().count_ones();
                 }
             }
-            if classes.cmp_eq(at(PENDING)).to_bitmask() != 0 {
+            if classes.cmp_eq(at(YET)).to_bitmask() != 0 {
                 for (r, n) in rows.iter().zip(&mut hits) {
                     let hit = v.cmp_eq(r.lead).and(v1.cmp_eq(r.next).or(r.two));
                     classes = classes.blend(r.classes.permute(v2.blend(v1, r.two)), hit);
                     *n = hit.to_bitmask().count_ones();
                 }
             }
-            let mut left = classes.cmp_eq(at(PENDING)).to_bitmask();
+            let mut left = classes.cmp_eq(at(YET)).to_bitmask();
+            yet = left;
             // The first two rows met that are not kept take the place of the two that this chunk used least.
             let (mut new, mut new_lead) = (0, false);
             while left != 0 {
                 let p = 64 * i + left.trailing_zeros() as usize;
                 let bit = left & left.wrapping_neg();
                 left ^= bit;
-                one[class_at(bytes, p) as usize] |= bit;
+                let mut c = BITS[class_at(bytes, p) as usize];
+                while c != 0 { one[c.trailing_zeros() as usize] |= bit; c &= c - 1; }
                 let (x, y) = (bytes[p], bytes[p + 1]);
                 // A code point whose 64 are of one class is its lead's to say, whatever its last byte.
-                if x & 0xF0 == 0xE0 && UNDER[x as usize & 15][y as usize & 63] != PENDING {
+                if x & 0xF0 == 0xE0 && UNDER[x as usize & 15][y as usize & 63] != YET {
                     if !new_lead && leads.iter().all(|l| l.0 != x) {
                         leads[(lead_hits[1] < lead_hits[0]) as usize] = (x, I::U8x64::load(cpu, &UNDER[x as usize & 15]));
                         new_lead = true;
@@ -235,33 +355,34 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64]) {
                 let row = WORDS[2 * block] as usize | (WORDS[2 * block + 1] as usize) << 8;
                 let k = (0..4).min_by_key(|&k| hits[k]).unwrap();
                 hits[k] = u32::MAX;
-                rows[k] = Row { lead: at(x), next: at(next), two: at(two), classes: I::U8x64::load(cpu, &WORDS[2 * BLOCKS + 64 * row..][..64]) };
+                rows[k] = Row { lead: at(x), next: at(next), two: at(two), classes: I::U8x64::load(cpu, &ROWS[64 * row..][..64]) };
                 new += 1;
             }
             classes
         } else {
             // The end of the text, where the bytes after a chunk are not there to be read: one by one.
             let chunk = &bytes[64 * i..];
-            let mut classes = [NONE; 64];
+            let mut classes = [NO; 64];
             for (j, &x) in chunk.iter().enumerate().take(64) {
-                if x < 0x80 { classes[j] = ASCII[x as usize]; } else if x >= 0xC0 { classes[j] = class_at(bytes, 64 * i + j); }
+                if x < 0x80 { classes[j] = ASCII_BITS[x as usize]; } else if x >= 0xC0 { classes[j] = BITS[class_at(bytes, 64 * i + j) as usize]; }
             }
             I::U8x64::load(cpu, &classes)
         };
-        let is = |c: u8| v.cmp_eq(at(c)).to_bitmask() | one.get(c as usize).copied().unwrap_or(0);
-        let later = is(NONE);
-        let (cr, lf) = (is(CR), is(LF));
-        let nl = cr | lf | is(NEWLINE);
+        // A mask a bit of the classes; what was looked up one by one has its bits beside.
+        let bit = |k: u32| v.and(at(1 << k)).cmp_eq(at(1 << k)).to_bitmask() & !yet | one[k as usize];
+        let (l, d, o, n, s, a, b, x) = (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7));
+        let later = x & !a & !b;
+        let (cr, lf, nl) = (n & a, n & b, n);
         // What is passed over, but for what starts a line: that is a code point as any other, of no class.
         let line = after(nl, later, &mut k.nl) | core::mem::take(&mut first);
-        let (zwj, wseg) = (is(ZWJ), is(WSEG));
-        let over = (is(EXTEND) | zwj | is(FORMAT)) & !line;
+        let other = !(l | d | o | n | s | x);
+        let (zwj, wseg) = (o & a, other & a & !b);
+        let over = o & !line;
         let pass = later | over;
-        let (hebrew, aletter_pict) = (is(HEBREW), is(ALETTER_PICT));
-        let letter = hebrew | is(ALETTER) | aletter_pict;
-        let (digit, katakana, joiner) = (is(NUMERIC), is(KATAKANA), is(EXTEND_NUM_LET));
-        let (sq, dq) = (is(SQ), is(DQ));
-        let mid = is(MID_NUM_LET) | sq;
+        let (letter, hebrew, other_letter) = (l & !(a & b), l & a & !b, l & a & b);
+        let (digit, katakana, joiner) = (d & !s, other & b & !a, other & a & b);
+        // Of a sign, what it may stand between: letters, digits, an apostrophe both, a quote Hebrew ones.
+        let (sq, dq, for_letters, for_digits) = (s & d, s & !a & !b, s & a, s & b);
         // The class of the one before, of those that count.
         let (letter_, hebrew_, digit_) = (after(letter, pass, &mut k.letter), after(hebrew, pass, &mut k.hebrew), after(digit, pass, &mut k.digit));
         let (katakana_, joiner_) = (after(katakana, pass, &mut k.katakana), after(joiner, pass, &mut k.joiner));
@@ -270,13 +391,13 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64]) {
         let mut glued = (plain_ | katakana_ | joiner_) & (plain | katakana | joiner) & !(katakana_ & plain) & !(plain_ & katakana);
         // A sign between two of a kind: no boundary after it, here, and none before it, which is said
         // once the one after it is seen. A Hebrew letter keeps an apostrophe whatever is after.
-        let in_word = after((is(MID_LETTER) | mid) & letter_, pass, &mut k.in_word) & letter;
-        let in_number = after((is(MID_NUM) | mid) & digit_, pass, &mut k.in_number) & digit;
+        let in_word = after(for_letters & letter_, pass, &mut k.in_word) & letter;
+        let in_number = after(for_digits & digit_, pass, &mut k.in_number) & digit;
         let in_hebrew = after(dq & hebrew_, pass, &mut k.in_hebrew) & hebrew;
         let between = in_word | in_number | in_hebrew;
         glued |= between | hebrew_ & sq;
         // Regional indicators go by twos from where their run begins. Seldom: one by one.
-        let flags = is(RI);
+        let flags = x & a & !b;
         if flags != 0 || k.flag {
             let mut b = !pass;
             while b != 0 {
@@ -288,9 +409,11 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64]) {
             }
         }
         // What stands right before, passed over or not: CR LF, a ZWJ and a pictograph, two spaces.
-        let pict = is(PICT) | aletter_pict;
+        let pict = b & (l & !a | x);
         let tied = after(cr, later, &mut k.cr) & lf | after(zwj, later, &mut k.zwj) & pict | after(wseg, later, &mut k.wseg) & wseg;
         bits[i] = !pass & !tied & (line | nl | !glued);
+        // A piece is a word by what it starts with.
+        like[i] = bits[i] & (plain | katakana | joiner | other_letter);
         // The boundary before the sign between two of a kind: the sign is the last before here that counts.
         let mut b = between;
         while b != 0 {
@@ -313,10 +436,10 @@ mod wide {
     use super::*;
     use core::arch::x86_64::*;
 
-    const NONE_W: u8 = 21;
-    const PENDING_W: u8 = 22;
+    const NONE_W: u8 = 22;
+    const PENDING_W: u8 = 23;
     /// A space of three bytes: what is tied to the one before is found by the bytes that one has.
-    const WSEG_W: u8 = 23;
+    const WSEG_W: u8 = 24;
 
     /// By a class, eight things said of it, a bit each.
     const fn table(f: [&[u8]; 8]) -> [u8; 64] {
@@ -337,7 +460,8 @@ mod wide {
     static Y: [u8; 64] = table([PLAIN, &[KATAKANA], WORD, &[EXTEND_NUM_LET], &[MID_LETTER, MID_NUM_LET, SQ], &[DQ], &[MID_NUM, MID_NUM_LET, SQ], &[SQ]]);
     // What is asked one by one, and what is tied to the one right before: lanes 3 to 6 over one another.
     static Z: [u8; 64] = table([&[NONE_W], &[CR, LF, NEWLINE], &[EXTEND, ZWJ, FORMAT], &[CR], &[ZWJ], &[WSEG], &[WSEG_W], &[RI]]);
-    static W: [u8; 64] = table([&[], &[], &[], &[LF], &[PICT, ALETTER_PICT], SPACE, SPACE, &[]]);
+    // In the last lane what a word starts with, which no lane of the other says anything of.
+    static W: [u8; 64] = table([&[], &[], &[], &[LF], &[PICT, ALETTER_PICT], SPACE, SPACE, &[HEBREW, ALETTER, ALETTER_PICT, NUMERIC, KATAKANA, EXTEND_NUM_LET, OTHER_LETTER]]);
     /// The lanes of a sign between two of a kind.
     const SIGNS: __mmask8 = 0x70;
 
@@ -371,7 +495,7 @@ mod wide {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni,bmi1,bmi2,popcnt,lzcnt")]
-    pub(super) fn starts(bytes: &[u8], bits: &mut [u64]) {
+    pub(super) fn starts(bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         // SAFETY: every load below is of 64 bytes that are there.
         let load = |a: &[u8]| { assert!(a.len() >= 64); unsafe { _mm512_loadu_si512(a.as_ptr().cast()) } };
         let at = |c: u8| _mm512_set1_epi8(c as i8);
@@ -498,6 +622,11 @@ mod wide {
             let free = !(line | nl);
             let none = _mm512_reduce_or_epi64(_mm512_or_si512(_mm512_and_si512(glued, _mm512_set1_epi64(free as i64)), tied)) as u64;
             bits[i] = !(pass | none | pairs & free);
+            // A piece is a word by what it starts with.
+            let mut ws = [0u64; 8];
+            // SAFETY: eight words to eight words.
+            unsafe { _mm512_storeu_si512(ws.as_mut_ptr().cast(), w) };
+            like[i] = bits[i] & ws[7];
             // The boundary before the sign between two of a kind: the sign is the last before here that counts.
             if _mm512_mask_test_epi64_mask(SIGNS, b, b) != 0 {
                 let mut bs = [0u64; 8];
