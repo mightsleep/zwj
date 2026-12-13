@@ -153,3 +153,16 @@ fn the_corpus_has_the_words_of_the_machine() {
         }
     }
 }
+
+#[test]
+fn a_room_used_again_has_the_words_of_a_new_one() {
+    let texts = ["Don't pay 3.50, o\u{308}k?", "", "🇨🇿🇨🇿 a\u{301}b", "x", &"שלום ע\"ש 1,5 ".repeat(40), "カタカナ_ひらがな 漢字", "\r\n\r\n", &"a b".repeat(100)];
+    let mut room = zwj::Room::new();
+    // Longer and shorter by turns, so that the room holds what a text before left in it.
+    for text in texts.iter().chain(texts.iter().rev()) {
+        let (words, want) = (room.words(text), zwj::words(text));
+        assert_eq!((words.bits(), words.word_bits()), (want.bits(), want.word_bits()), "{text:?}");
+        assert!(words.tokens().eq(want.tokens()), "{text:?}");
+        room = words.into_room();
+    }
+}

@@ -82,6 +82,14 @@ impl<'a> Pieces<'a> {
         Rank9::from_parts(self.bits(), counts, select)
     }
 
+    /// The bitmap, given back: what was asked of the allocator for it is there to be used again.
+    pub(crate) fn into_bits(self) -> Vec<u64> {
+        match self.bits {
+            Bits::Few(_) => Vec::new(),
+            Bits::Many(words) => words,
+        }
+    }
+
     /// The text the pieces are of.
     pub fn text(&self) -> &'a str {
         self.text

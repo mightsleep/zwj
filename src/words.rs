@@ -39,14 +39,57 @@ use hakmem::isa::Isa;
 /// ```
 pub fn words(text: &str) -> Words<'_> {
     let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
+    fill(text, &mut bits, &mut like);
+    Words { pieces: Pieces::from_bits(text, bits), like }
+}
+
+/// The bitmaps of a text, by the shortest way the machine has.
+fn fill(text: &str, bits: &mut [u64], like: &mut [u64]) {
     #[cfg(target_arch = "x86_64")]
     if wide::fits() {
         // SAFETY: the machine has what the kernel is written for.
-        unsafe { wide::starts(text.as_bytes(), &mut bits, &mut like) };
-        return Words { pieces: Pieces::from_bits(text, bits), like };
+        unsafe { wide::starts(text.as_bytes(), bits, like) };
+        return;
     }
-    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits, &mut like));
-    Words { pieces: Pieces::from_bits(text, bits), like }
+    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), bits, like));
+}
+
+/// The room the words of a text were in, for the words of the next: [`words`] asks the allocator for two
+/// bitmaps every time, which over many short texts is most of the work. A room is asked for once, grows to
+/// the longest text it has held, and is handed back by [`Words::into_room`].
+///
+/// ```
+/// let mut room = zwj::Room::new();
+/// let mut count = 0;
+/// for line in ["Don't pay 3.50", "ok?"] {
+///     let words = room.words(line);
+///     count += words.tokens().count();
+///     room = words.into_room();
+/// }
+/// assert_eq!(count, 4);
+/// ```
+#[derive(Debug, Default)]
+pub struct Room {
+    bits: Vec<u64>,
+    like: Vec<u64>,
+}
+
+impl Room {
+    /// A room that holds nothing yet.
+    pub fn new() -> Room {
+        Room::default()
+    }
+
+    /// The words of `text`, as [`words`] has them, in this room.
+    pub fn words(self, text: &str) -> Words<'_> {
+        let Room { mut bits, mut like } = self;
+        let n = text.len().div_ceil(64);
+        // The kernel writes every word of both; nothing of the text before is read.
+        bits.resize(n, 0);
+        like.resize(n, 0);
+        fill(text, &mut bits, &mut like);
+        Words { pieces: Pieces::from_bits(text, bits), like }
+    }
 }
 
 /// [`words`] the way every machine can go, for the tests of a machine that has a shorter one.
@@ -84,6 +127,11 @@ impl<'a> Words<'a> {
     /// ```
     pub fn tokens(&self) -> Tokens<'_, 'a> {
         Tokens { text: self.pieces.text(), bits: self.pieces.bits(), like: &self.like, word: 0, run: Run::default(), starts: [0; KEPT], ends: [0; KEPT], at: 0, started: 0, ended: 0 }
+    }
+
+    /// The room these words are in, for the words of another text: [`Room`].
+    pub fn into_room(self) -> Room {
+        Room { bits: self.pieces.into_bits(), like: self.like }
     }
 
     /// Whether the piece that starts at byte `at` is a word. False where no piece starts.
@@ -566,7 +614,9 @@ mod wide {
         let load = |a: &[u8]| { assert!(a.len() >= 64); unsafe { _mm512_loadu_si512(a.as_ptr().cast()) } };
         let at = |c: u8| _mm512_set1_epi8(c as i8);
         let (low, high) = (load(&ASCII[..64]), load(&ASCII[64..]));
-        let whole = load(&core::array::from_fn::<u8, 64, _>(|i| WHOLE_W[i % 16]));
+        // SAFETY: the table is sixteen bytes. It is not written out on the stack to be read whole: a read
+        // of 64 bytes waits for the writes of 16 it is made of.
+        let whole = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(WHOLE_W.as_ptr().cast())) };
         let (tx, ty, tz, tw) = (load(&X), load(&Y), load(&Z), load(&W));
         // The eight bytes of a lane turned over, as the instruction reads its matrix from the top; and the
         // byte that takes bit `i` of each as its own, for byte `i`.
@@ -585,8 +635,14 @@ mod wide {
         for i in 0..bits.len() {
             let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
             let mut left = 0u64;
-            let c = if 64 * i + 66 <= bytes.len() {
-                let (v, v1, v2) = (load(&bytes[64 * i..]), load(&bytes[64 * i + 1..]), load(&bytes[64 * i + 2..]));
+            // The end of the text is read as the rest of it is, but for the bytes that are not there: a read
+            // under a mask asks nothing of them.
+            let whole_chunk = 64 * i + 66 <= bytes.len();
+            let there = |d: usize| match bytes.len().saturating_sub(64 * i + d) { 0 => 0, n if n >= 64 => !0u64, n => !0u64 >> (64 - n) };
+            // SAFETY: a byte whose bit is not in the mask is not read, and those whose bit is are of the text.
+            let part = |d: usize| unsafe { _mm512_maskz_loadu_epi8(there(d), bytes.as_ptr().wrapping_add(64 * i + d).cast()) };
+            let c = {
+                let (v, v1, v2) = if whole_chunk { (load(&bytes[64 * i..]), load(&bytes[64 * i + 1..]), load(&bytes[64 * i + 2..])) } else { core::hint::cold_path(); (part(0), part(1), part(2)) };
                 let lead = _mm512_cmpge_epu8_mask(v, at(0xC0));
                 let mut c = _mm512_permutex2var_epi8(low, v, high);
                 c = _mm512_mask_mov_epi8(c, _mm512_movepi8_mask(v) as __mmask64, at(NONE_W));
@@ -611,16 +667,12 @@ mod wide {
                     left = _mm512_cmpeq_epi8_mask(c, at(PENDING_W));
                 }
                 c
-            } else {
-                let mut classes = [NONE_W; 64];
-                for (j, &x) in bytes[64 * i..].iter().enumerate().take(64) {
-                    if x < 0x80 { classes[j] = ASCII[x as usize]; } else if x >= 0xC0 { classes[j] = class_w(bytes, 64 * i + j); }
-                }
-                load(&classes)
             };
             // What the lanes wait for, asked of the classes by compares: it is ready before the lanes are.
             const { assert!(CR == 1 && LF == 2 && NEWLINE == 3 && EXTEND == 4 && ZWJ == 5 && FORMAT == 6) };
-            let later = _mm512_cmpeq_epi8_mask(c, at(NONE_W));
+            // Past the end nothing starts: the bytes that are not there are passed over, whatever class a
+            // zero has.
+            let later = _mm512_cmpeq_epi8_mask(c, at(NONE_W)) | if whole_chunk { 0 } else { !there(0) };
             let mut nl = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(c, at(CR)), at(3));
             let mut over = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(c, at(EXTEND)), at(3));
             let c = _mm512_permutexvar_epi8(rev, c);
@@ -639,6 +691,8 @@ mod wide {
                 y = _mm512_mask_or_epi64(y, Y[k], y, bit);
                 z = _mm512_mask_or_epi64(z, Z[k], z, bit);
                 w = _mm512_mask_or_epi64(w, W[k], w, bit);
+                // A row is kept for the chunks to come, and the last has none.
+                if !whole_chunk { continue; }
                 let (lead, next) = (bytes[p], bytes[p + 1]);
                 // A code point whose 64 are of one class is its lead's to say, whatever its last byte.
                 if lead & 0xF0 == 0xE0 && UNDER_W[lead as usize & 15][next as usize & 63] != PENDING_W {
