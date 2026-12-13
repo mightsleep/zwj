@@ -357,3 +357,32 @@ fn code_points_and_units_of_utf16_are_where_the_walk_finds_them() {
         assert!(!format!("{units:?}").is_empty());
     }
 }
+
+/// A short text the filter stops late: the table goes from the code point before the stop and not from the
+/// start of the text, so what is before the stop is of every class, after every head that the filter lets
+/// through, a CR before an LF among them; and the parts of the corpus that are short.
+#[test]
+fn a_short_text_stopped_late_has_its_clusters() {
+    let p = props();
+    let s = Segmenter::with(Tables::from_bytes(&table_bytes(&p)));
+    let same = |text: &str| assert!(s.clusters(text).offsets().eq(text.grapheme_indices(true).map(|w| w.0)), "{:?}", text.chars().map(|c| format!("{:04X}", c as u32)).collect::<Vec<_>>());
+    let one: Vec<char> = zwj::ucd::classes(&p).iter().map(|&class| (0x80..0x110000).filter_map(char::from_u32).find(|&c| p[c as usize] == class).unwrap_or('a')).chain(['a', '\r', '\n', '\u{1F469}', '\u{915}']).collect();
+    let heads = ["", "a", "\r", "a\r", "\r\n", "plain words, and more of them than a chunk of sixty-four bytes can hold: ", "Příliš žluťoučký kůň úpěl ďábelské ódy, a pak ještě jednou a potřetí: "];
+    for head in heads {
+        for &x in &one {
+            for &y in &one {
+                for &z in &one {
+                    same(&format!("{head}{x}{y}{z} and a tail"));
+                }
+            }
+        }
+    }
+    for f in std::fs::read_dir("corpus").into_iter().flatten().map(|e| e.unwrap().path()) {
+        let text = std::fs::read_to_string(&f).unwrap();
+        let text = &text[..text.floor_char_boundary(60_000)];
+        for (n, at) in (0..text.len()).step_by(37).enumerate() {
+            let (from, len) = (text.ceil_char_boundary(at), 20 + 59 * n % 230);
+            same(&text[from..text.floor_char_boundary((from + len).min(text.len()))]);
+        }
+    }
+}

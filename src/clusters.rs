@@ -29,6 +29,10 @@ const TABLE: usize = 32;
 /// with one goes the kernel's slow way, which costs more than the table's walk of a text that has few.
 const FOURS: usize = 6;
 
+/// And those where the filter stops this many code points at most, a mark or two in a line of text: the
+/// table goes from the first of them, and the kernel would make its tables ready for a chunk.
+const STOPS: usize = 2;
+
 /// What finds the clusters of a text: the tables, made once, and the way this machine goes by them.
 ///
 /// The clusters of a part of a text need no pass over what is before it. What the rules remember, they
@@ -382,12 +386,13 @@ impl Segmenter {
 
     /// [`walked`](Self::walked) into `bits`, which are zeros and a word more than the text has.
     fn walk(&self, text: &str, bits: &mut [u64]) {
-        self.walk_from(text, bits, 0)
+        self.walk_from(text, bits, 0, 0)
     }
 
     /// The walk, the filter not asked before the byte `ask`: whoever asked it of the bytes before was
-    /// stopped there, and that counts as the first stop.
-    fn walk_from(&self, text: &str, bits: &mut [u64], ask: usize) {
+    /// stopped there, and that counts as the first stop. And from the byte `start`, a code point's first,
+    /// as if the text began there: the bits before it are the caller's, and so is its own.
+    fn walk_from(&self, text: &str, bits: &mut [u64], start: usize, ask: usize) {
         use crate::filter::STEP;
         const LOW: u64 = 0x0101_0101_0101_0101;
         // A bit of every byte brought together, as the squares of a file are by a multiplication.
@@ -405,7 +410,7 @@ impl Segmenter {
                 if b > 64 - $n { bits[w + 1] |= m.checked_shr(64 - b as u32).unwrap_or(0); }
             }};
         }
-        let (mut state, mut i) = (0, 0);
+        let (mut state, mut i) = (0, start);
         let (mut rest, mut short) = (0usize, 0usize);
         // The filter is not asked every step of a text it stops: after a stop not for some bytes, twice as
         // many after every stop that follows one soon, and none after a step let through. `ask` is the
@@ -577,10 +582,14 @@ impl Segmenter {
             // The filter alone, where it lets the text through: no copy and nothing made for a pass.
             // SAFETY, here and below: `with` saw the features the kernel is compiled for, which is what
             // `wide` says.
-            if let Some(fours) = unsafe { crate::kernel::calm(&self.k, bytes, &mut bits) } {
+            if let Some((fours, stop, stops)) = unsafe { crate::kernel::calm(&self.k, bytes, STOPS, &mut bits) } {
                 // Or where it has a few code points of four bytes, an emoji or a flag or two in a line of
                 // text: those send a chunk the kernel's slow way, and the table has little to do.
-                if bytes.len() < self.table || self.table > 0 && (1..=FOURS).contains(&fours) { return self.few_walked(text); }
+                if bytes.len() < self.table || self.table > 0 && ((1..=FOURS).contains(&fours) || stops <= STOPS) {
+                    // A stop among the first bytes leaves nothing to skip: the table from the start, as ever.
+                    if stop < 16 { return self.few_walked(text); }
+                    return self.few_stopped(text, bits, stop);
+                }
                 let mut buf = [0u8; BEFORE + FEW + AFTER];
                 buf[BEFORE..BEFORE + bytes.len()].copy_from_slice(bytes);
                 unsafe { crate::kernel::kernel(&self.k, &buf, BEFORE, chunks, &mut bits) };
@@ -594,28 +603,45 @@ impl Segmenter {
         if self.filter {
             // A lead of four bytes among the first sixteen is mostly an emoji, which the filter stops: a
             // look that costs less than the filter's tables do.
-            if bytes.len() >= 16 && bytes[..16].iter().fold(0, |m, &b| m.max(b)) >= 0xF0 { return self.few_from(text, 16); }
+            if bytes.len() >= 16 && bytes[..16].iter().fold(0, |m, &b| m.max(b)) >= 0xF0 { return self.few_from(text, 0, 16); }
             match crate::filter::calm(bytes, &mut bits) {
                 Ok(()) => {
                     if bytes.len() % 64 != 0 { bits[bytes.len() / 64] &= (1 << (bytes.len() % 64)) - 1; }
                     return bits;
                 }
                 // The table is told where the filter stopped, and does not ask it of those bytes again.
-                Err(at) => return self.few_from(text, at + 16),
+                Err(at) => return self.few_from(text, 0, at + 16),
             }
         }
         self.few_walked(text)
     }
 
-    /// The bitmap of a short text by the table.
-    fn few_walked(&self, text: &str) -> [u64; FEW / 64] {
-        self.few_from(text, 0)
+    /// The bitmap of a short text the filter stopped first at the byte `stop`, where `bits` are the starts
+    /// of its code points up to there. All before the stop is let through: the table goes from the code
+    /// point before the stop, which nothing before it reaches, as it is calm and so are all before it. Its
+    /// own bit is the filter's, which knows a CR before an LF; and the filter is not asked of the stop again.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn few_stopped(&self, text: &str, mut bits: [u64; FEW / 64], stop: usize) -> [u64; FEW / 64] {
+        let bytes = text.as_bytes();
+        let from = (0..stop).rev().find(|&i| bytes[i] & 0xC0 != 0x80).unwrap_or(0);
+        let walked = self.few_from(text, from, stop + 1);
+        for (w, word) in bits.iter_mut().enumerate() {
+            let kept = if from / 64 > w { !0 } else if from / 64 == w { !0 >> (63 - from % 64) } else { 0 };
+            *word = *word & kept | walked[w] & !kept;
+        }
+        bits
     }
 
-    /// The same, the filter not asked before the byte `ask`.
-    fn few_from(&self, text: &str, ask: usize) -> [u64; FEW / 64] {
+    /// The bitmap of a short text by the table.
+    fn few_walked(&self, text: &str) -> [u64; FEW / 64] {
+        self.few_from(text, 0, 0)
+    }
+
+    /// The same from the byte `start`, the filter not asked before the byte `ask`.
+    fn few_from(&self, text: &str, start: usize, ask: usize) -> [u64; FEW / 64] {
         let (mut room, mut bits) = ([0u64; FEW / 64 + 1], [0u64; FEW / 64]);
-        self.walk_from(text, &mut room, ask);
+        self.walk_from(text, &mut room, start, ask);
         bits.copy_from_slice(&room[..FEW / 64]);
         bits
     }

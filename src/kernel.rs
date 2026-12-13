@@ -526,6 +526,37 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> u64 {
     }
 }
 
+/// The code points the filter stopped in a chunk, asked one by one: the marks among them that stick, or
+/// nothing where one of them is more than a mark, a linker or a jamo or what else the gate is for. A mark
+/// after a control does not stick, which is asked of the code point before it. Inlined: a call would have
+/// the chunk put away all it keeps in vector registers, which costs a text of Arabic more than half of
+/// what this way gains it.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
+unsafe fn sparse(k: &K, p: *const u8, stops: u64) -> Option<u64> {
+    unsafe {
+        let (mut left, mut gone) = (stops, 0u64);
+        while left != 0 {
+            let i = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let (s, x) = slot_at(k, p, i);
+            let byte = *k.t.props.get_unchecked(s).get_unchecked(x as usize);
+            if byte & (GATE | LNK | CTRL | DEEP) != 0 { return None; }
+            if byte & STICK == 0 { continue; }
+            let q = p.add(i);
+            // The first of the text has nothing before it, and starts a cluster whatever it is.
+            if q > k.start {
+                let c = decode(back(q));
+                if !(c < 0x20 || c == 0x7F || has(&k.t.cp_ctrl, c)) { gone |= 1 << i; }
+            }
+        }
+        Some(gone)
+    }
+}
+
+/// The most code points the filter may stop in a chunk for them to be asked one by one.
+const SPARSE: u32 = 4;
+
 /// A chunk. Emoji come into a text by three leads, and what asks for their ways is told by the bytes as they
 /// are: a lead of four bytes, or a ZWJ, E2 80 8D. So the one branch that the text decides has its answer
 /// before any table is asked: a wrong guess costs little. What is left here is two blocks
@@ -557,9 +588,21 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> u64 {
             // subtraction, and with it the slot's owner xor the lead.
             let at = |t: &[__m512i; 2]| _mm512_permutex2var_epi8(t[0], slot, t[1]);
             let out = _mm512_or_si512(_mm512_subs_epu8(_mm512_sub_epi8(last, at(&k.lo)), at(&k.len)), whose);
-            if _mm512_testn_epi8_mask(out, b(0xFF)) == 0 {
+            // The answer a bit a byte: the code points stopped, and not only whether there is one.
+            let stops = _mm512_testn_epi8_mask(out, b(0xFF));
+            if stops == 0 {
                 seen.odd = 0; seen.fast = true;
                 return _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf & !carried;
+            }
+            // A few stopped, and each a mark that sticks and no more than that: a mark or two in a line of
+            // Arabic. Their boundaries are taken away and the chunk is as one let through, whatever blocks
+            // it has: nothing here is kept from chunk to chunk, and no chunk that needs what is kept comes
+            // here.
+            if stops.count_ones() <= SPARSE {
+                if let Some(gone) = sparse(k, p, stops) {
+                    seen.odd = 0; seen.fast = true;
+                    return _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !gone & !crlf & !carried;
+                }
             }
             seen.step = if (p as usize).wrapping_sub(seen.until as usize) < 64 * 4 { (2 * seen.step + 1).min(255) } else { 0 };
             seen.until = p.add(64 + 64 * seen.step);
@@ -640,11 +683,13 @@ pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bound
 /// The bitmap of a short text where the filter lets every chunk of it through, which is most short texts
 /// that are not ASCII: the filter of `chunk` alone, with none of what a pass keeps from chunk to chunk made
 /// for it, and the text read where it lies. A byte the text has not is not read: the load is masked, and it
-/// is zero. Nothing where it lets the text through. Where the filter stops a chunk, how many code points of
-/// four bytes the text has, which is what the caller picks its way by; and then `bounds` are not to be
-/// used. Nor are the bits past the text.
+/// is zero. Nothing where it lets the text through. Where the filter stops, what the caller picks its way
+/// by: how many code points of four bytes the text has, the byte of the first code point stopped, and how
+/// many are stopped; and then `bounds` are the starts of the code points, which are the clusters' up to the
+/// first stop and no further. Once more than `enough` are stopped they are counted no more. The bits past
+/// the text are not to be used.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
-pub unsafe fn calm(t: &Tables, text: &[u8], bounds: &mut [u64]) -> Option<usize> {
+pub unsafe fn calm(t: &Tables, text: &[u8], enough: usize, bounds: &mut [u64]) -> Option<(usize, usize, usize)> {
     assert!(bounds.len() >= text.len().div_ceil(64));
     unsafe {
         // The 64 bytes from byte `at` of the text, which may be before its start or past its end.
@@ -656,7 +701,9 @@ pub unsafe fn calm(t: &Tables, text: &[u8], bounds: &mut [u64]) -> Option<usize>
         let b = |x: u8| _mm512_set1_epi8(x as i8);
         let two = |a: &[u8; 128]| [_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(a.as_ptr().add(64).cast())];
         let (g, v, lo, len) = (_mm512_loadu_si512(t.g.as_ptr().cast()), two(&t.v), two(&t.lo), two(&t.len));
-        for (c, out) in bounds.iter_mut().enumerate().take(text.len().div_ceil(64)) {
+        // A chunk asked: the bytes of the answer, zero where a code point is stopped, and the starts of its
+        // code points.
+        let ask = |c: usize| {
             let at = 64 * c as isize;
             let (before, v0, v1, v2) = (from(at - 1), from(at), from(at + 1), from(at + 2));
             let lead = _mm512_cmplt_epu8_mask(v0, b(0xE0));
@@ -665,14 +712,56 @@ pub unsafe fn calm(t: &Tables, text: &[u8], bounds: &mut [u64]) -> Option<usize>
             let last = _mm512_mask_blend_epi8(lead, v2, v1);
             let of = |t: &[__m512i; 2]| _mm512_permutex2var_epi8(t[0], slot, t[1]);
             let stopped = _mm512_or_si512(_mm512_subs_epu8(_mm512_sub_epi8(last, of(&lo)), of(&len)), _mm512_xor_si512(of(&v), v0));
-            if _mm512_testn_epi8_mask(stopped, b(0xFF)) != 0 {
-                let fours = |c: usize| _mm512_cmpge_epu8_mask(from(64 * c as isize), b(0xF0)).count_ones() as usize;
-                return Some((0..text.len().div_ceil(64)).map(fours).sum());
-            }
             let crlf = _mm512_testn_epi8_mask(_mm512_or_si512(_mm512_xor_si512(before, b(13)), _mm512_xor_si512(v0, b(10))), b(0xFF));
-            *out = _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf;
+            (stopped, _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf)
+        };
+        let chunks = text.len().div_ceil(64);
+        for c in 0..chunks {
+            let (stopped, starts) = ask(c);
+            bounds[c] = starts;
+            if _mm512_testn_epi8_mask(stopped, b(0xFF)) != 0 {
+                // The answer is a bit a byte already: where the first is, and not only that there is one. And
+                // how many, of this chunk and of those after it while the caller still asks.
+                let stops = _mm512_testn_epi8_mask(stopped, b(0xFF));
+                let mut count = stops.count_ones() as usize;
+                for c in c + 1..chunks {
+                    if count > enough { break; }
+                    count += _mm512_testn_epi8_mask(ask(c).0, b(0xFF)).count_ones() as usize;
+                }
+                let fours = (0..chunks).map(|c| _mm512_cmpge_epu8_mask(from(64 * c as isize), b(0xF0)).count_ones() as usize).sum();
+                return Some((fours, 64 * c + stops.trailing_zeros() as usize, count));
+            }
         }
         None
+    }
+}
+
+/// Where the filter stops a text: a bit at the lead of every code point that may be one the rules look at,
+/// a word of `stops` a chunk. What [`calm`] asks, and the answer kept: a chunk with no bit is one it lets
+/// through. A chunk in the middle of the text is read where it lies, and one at its end by a masked load.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
+pub unsafe fn stops(t: &Tables, text: &[u8], stops: &mut [u64]) {
+    assert!(stops.len() >= text.len().div_ceil(64));
+    unsafe {
+        let b = |x: u8| _mm512_set1_epi8(x as i8);
+        let two = |a: &[u8; 128]| [_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(a.as_ptr().add(64).cast())];
+        let (g, v, lo, len) = (_mm512_loadu_si512(t.g.as_ptr().cast()), two(&t.v), two(&t.lo), two(&t.len));
+        for (c, out) in stops.iter_mut().enumerate().take(text.len().div_ceil(64)) {
+            let at = 64 * c;
+            let from = |d: usize| {
+                if at + d + 64 <= text.len() { return _mm512_loadu_si512(text.as_ptr().add(at + d).cast()); }
+                let left = text.len().saturating_sub(at + d);
+                _mm512_maskz_loadu_epi8(if left == 0 { 0 } else { !0u64 >> (64 - left) }, text.as_ptr().wrapping_add(at + d).cast())
+            };
+            let (v0, v1, v2) = (from(0), from(1), from(2));
+            let lead = _mm512_cmplt_epu8_mask(v0, b(0xE0));
+            let key = _mm512_permutexvar_epi8(v0, g);
+            let slot = _mm512_and_si512(_mm512_mask_add_epi8(key, !lead, key, v1), b(0x7F));
+            let last = _mm512_mask_blend_epi8(lead, v2, v1);
+            let of = |t: &[__m512i; 2]| _mm512_permutex2var_epi8(t[0], slot, t[1]);
+            let stopped = _mm512_or_si512(_mm512_subs_epu8(_mm512_sub_epi8(last, of(&lo)), of(&len)), _mm512_xor_si512(of(&v), v0));
+            *out = _mm512_testn_epi8_mask(stopped, b(0xFF));
+        }
     }
 }
 
