@@ -56,7 +56,7 @@ pub use chars::{Chars, Utf16, chars, utf16};
 pub use clusters::{Clusters, Segmenter, clusters};
 pub use lines::{Lines, lines};
 pub use pieces::{Indices, Iter, Pieces};
-pub use words::{Room, Tokens, Words, words};
+pub use words::{Room, TokenRanges, Tokens, Words, words, words_in};
 #[doc(hidden)]
 pub use words::words_portable;
 

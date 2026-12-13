@@ -166,3 +166,41 @@ fn a_room_used_again_has_the_words_of_a_new_one() {
         room = words.into_room();
     }
 }
+
+/// The pieces of the whole text that hold a byte of the range, and where the first starts.
+fn held(text: &str, range: std::ops::Range<usize>) -> (usize, Vec<usize>) {
+    let all = zwj::words(text);
+    let starts: Vec<usize> = all.offsets().chain([text.len()]).collect();
+    let pieces: Vec<(usize, usize)> = starts.windows(2).map(|w| (w[0], w[1])).filter(|&(a, b)| a < range.end && b > range.start || range.is_empty() && a < range.start && b > range.start).collect();
+    let start = pieces.first().map_or(if range.is_empty() { all.floor(range.start) } else { range.start }, |p| p.0);
+    (start, pieces.iter().map(|p| p.0 - start).collect())
+}
+
+#[test]
+fn the_words_of_a_part_are_the_words_of_the_whole() {
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 33) as usize % n };
+    for round in 0..40_000 {
+        // Spaces and line feeds among the few, and some rounds neither: the part is then read from the start.
+        let mut few: Vec<char> = (0..2 + next(5)).map(|_| POOL[next(POOL.len())]).collect();
+        if round % 4 != 0 { few.extend([' ', 'a', '\n', ' ', '1'].iter().take(1 + next(5))); }
+        let text: String = (0..next(if round % 2 == 0 { 40 } else { 400 })).map(|_| few[next(few.len())]).collect();
+        let (a, b) = (next(text.len() + 1), next(text.len() + 1));
+        let range = a.min(b)..if round % 7 == 0 { a.min(b) } else { a.max(b) };
+        let (start, words) = zwj::words_in(&text, range.clone());
+        let (want_start, want) = held(&text, range.clone());
+        assert_eq!((start, words.offsets().collect::<Vec<_>>()), (want_start, want), "{text:?} {range:?}");
+        let all = zwj::words(&text);
+        assert!(all.token_ranges().map(|r| &text[r]).eq(all.tokens()), "{text:?}");
+    }
+    for f in std::fs::read_dir("corpus").into_iter().flatten().map(|e| e.unwrap().path()) {
+        let text = std::fs::read_to_string(&f).unwrap();
+        let text = &text[..text.floor_char_boundary(60_000)];
+        for _ in 0..300 {
+            let a = next(text.len() + 1);
+            let range = a..(a + next(300)).min(text.len());
+            let (start, words) = zwj::words_in(text, range.clone());
+            assert_eq!((start, words.offsets().collect::<Vec<_>>()), held(text, range.clone()), "{} {range:?}", f.display());
+        }
+    }
+}

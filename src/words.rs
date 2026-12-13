@@ -26,7 +26,8 @@
 //! additions of a step are one.
 
 use crate::classify::WORDS;
-use crate::pieces::Pieces;
+use crate::pieces::{FEW, Pieces};
+use core::ops::Range;
 use hakmem::Lanes;
 use hakmem::isa::Isa;
 
@@ -37,10 +38,52 @@ use hakmem::isa::Isa;
 /// let words = zwj::words("Don't pay 3.50, o\u{308}k?");
 /// assert!(words.iter().eq(["Don't", " ", "pay", " ", "3.50", ",", " ", "o\u{308}k", "?"]));
 /// ```
+///
+/// The rules have no dictionary. A text in a script that puts no spaces between its words, Chinese,
+/// Japanese or Thai, comes out a piece an ideograph, a run of Katakana, or a syllable with its marks, and
+/// a pictograph is a piece that is no word: [`tokens`](Words::tokens) leaves it out.
 pub fn words(text: &str) -> Words<'_> {
-    let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
+    let n = text.len().div_ceil(64);
+    if text.len() <= FEW {
+        // A short text keeps its bitmaps where its words are, and asks nothing of the allocator.
+        let (mut bits, mut like) = ([0u64; FEW / 64], [0u64; FEW / 64]);
+        fill(text, &mut bits[..n], &mut like[..n]);
+        return Words { pieces: Pieces::few(text, bits), like: Like::Few(like) };
+    }
+    let (mut bits, mut like) = (vec![0u64; n], vec![0u64; n]);
     fill(text, &mut bits, &mut like);
-    Words { pieces: Pieces::from_bits(text, bits), like }
+    Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
+}
+
+/// The words of the bytes `range` of `text`, and the byte where the first of them starts: the pieces
+/// that hold a byte of the range, whole, as [`words`] of the whole text has them. An empty range at a
+/// boundary holds none.
+///
+/// The rules of the words look two code points back and one ahead, and count regional indicators from
+/// where their run begins; after a line feed, and at what follows a space, they are where they would be at
+/// the start of a text. The text is read from the last such place before the range to the first after it,
+/// a line at the worst, and not from its start.
+///
+/// ```
+/// let text = "one two\nDon't pay 3.50 now";
+/// let (start, words) = zwj::words_in(text, 10..19);
+/// assert_eq!(start, 8);
+/// assert!(words.iter().eq(["Don't", " ", "pay", " ", "3.50"]));
+/// ```
+pub fn words_in(text: &str, range: Range<usize>) -> (usize, Words<'_>) {
+    assert!(range.start <= range.end && range.end <= text.len());
+    let bytes = text.as_bytes();
+    // Where the rules remember nothing: past a line feed, and at a byte of ASCII that is no space and
+    // has a space before it, which nothing ties to what is before and nothing after looks beyond.
+    let fresh = |p: usize| p == 0 || p == bytes.len() || bytes[p - 1] == b'\n' || bytes[p - 1] == b' ' && bytes[p] < 0x80 && bytes[p] != b' ';
+    let from = (0..=range.start).rev().find(|&p| fresh(p)).unwrap();
+    let to = (range.end.max(from + 1).min(bytes.len())..=bytes.len()).find(|&p| fresh(p)).unwrap();
+    let all = words(&text[from..to]);
+    let start = from + all.floor(range.start - from);
+    let end = if range.is_empty() && start == range.start { start } else { from + all.ceil(range.end - from) };
+    // Between two boundaries the pieces are what they are in the whole text: what made the first a
+    // boundary is all the rules knew of the text before it.
+    (start, words(&text[start..end]))
 }
 
 /// The bitmaps of a text, by the shortest way the machine has.
@@ -57,6 +100,9 @@ fn fill(text: &str, bits: &mut [u64], like: &mut [u64]) {
 /// The room the words of a text were in, for the words of the next: [`words`] asks the allocator for two
 /// bitmaps every time, which over many short texts is most of the work. A room is asked for once, grows to
 /// the longest text it has held, and is handed back by [`Words::into_room`].
+///
+/// A text of 256 bytes at most needs none: [`words`] keeps the bitmaps of such a text where its words are,
+/// which is shorter than the way through a room.
 ///
 /// ```
 /// let mut room = zwj::Room::new();
@@ -88,7 +134,7 @@ impl Room {
         bits.resize(n, 0);
         like.resize(n, 0);
         fill(text, &mut bits, &mut like);
-        Words { pieces: Pieces::from_bits(text, bits), like }
+        Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
     }
 }
 
@@ -97,7 +143,7 @@ impl Room {
 pub fn words_portable(text: &str) -> Words<'_> {
     let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
     hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits, &mut like));
-    Words { pieces: Pieces::from_bits(text, bits), like }
+    Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
 }
 
 /// A text and where its words start: the pieces between the word boundaries, all of them, the spaces and
@@ -107,7 +153,14 @@ pub fn words_portable(text: &str) -> Words<'_> {
 pub struct Words<'a> {
     pieces: Pieces<'a>,
     /// A bit where a piece starts that is a word.
-    like: Vec<u64>,
+    like: Like,
+}
+
+/// The bitmap of the words: of a short text here, of a longer one on the heap, as the pieces have theirs.
+#[derive(Debug)]
+enum Like {
+    Few([u64; FEW / 64]),
+    Many(Vec<u64>),
 }
 
 impl<'a> core::ops::Deref for Words<'a> {
@@ -126,23 +179,37 @@ impl<'a> Words<'a> {
     /// assert!(words.tokens().eq(["Don't", "pay", "3.50", "ok"]));
     /// ```
     pub fn tokens(&self) -> Tokens<'_, 'a> {
-        Tokens { text: self.pieces.text(), bits: self.pieces.bits(), like: &self.like, word: 0, run: Run::default(), starts: [0; KEPT], ends: [0; KEPT], at: 0, started: 0, ended: 0 }
+        Tokens { text: self.pieces.text(), bits: self.pieces.bits(), like: self.word_bits(), word: 0, run: Run::default(), starts: [0; KEPT], ends: [0; KEPT], at: 0, started: 0, ended: 0 }
     }
 
     /// The room these words are in, for the words of another text: [`Room`].
     pub fn into_room(self) -> Room {
-        Room { bits: self.pieces.into_bits(), like: self.like }
+        Room { bits: self.pieces.into_bits(), like: match self.like { Like::Few(_) => Vec::new(), Like::Many(like) => like } }
     }
 
     /// Whether the piece that starts at byte `at` is a word. False where no piece starts.
     pub fn is_word(&self, at: usize) -> bool {
-        self.like.get(at / 64).is_some_and(|w| w >> (at % 64) & 1 == 1)
+        self.word_bits().get(at / 64).is_some_and(|w| w >> (at % 64) & 1 == 1)
     }
 
     /// The bitmap of the words: bit `i % 64` of word `i / 64` is set where a piece starts at byte `i` that
     /// is a word. A subset of [`bits`](Pieces::bits).
     pub fn word_bits(&self) -> &[u64] {
-        &self.like
+        match &self.like {
+            Like::Few(words) => &words[..self.pieces.text().len().div_ceil(64)],
+            Like::Many(words) => words,
+        }
+    }
+
+    /// The pieces that are words, each as the bytes of the text it is: what an index keeps of a word, and
+    /// what marks it in the text.
+    ///
+    /// ```
+    /// let words = zwj::words("Don't pay 3.50");
+    /// assert!(words.token_ranges().eq([0..5, 6..9, 10..14]));
+    /// ```
+    pub fn token_ranges(&self) -> TokenRanges<'_, 'a> {
+        TokenRanges(self.tokens())
     }
 }
 
@@ -234,6 +301,33 @@ impl<'a> Iterator for Tokens<'_, 'a> {
 }
 
 impl ExactSizeIterator for Tokens<'_, '_> {}
+
+/// The pieces of a text that are words, as ranges of its bytes: [`Words::token_ranges`].
+#[derive(Debug, Clone)]
+pub struct TokenRanges<'w, 'a>(Tokens<'w, 'a>);
+
+impl Iterator for TokenRanges<'_, '_> {
+    type Item = Range<usize>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Range<usize>> {
+        let t = &mut self.0;
+        if t.at == t.ended && !t.more() { return None; }
+        t.at += 1;
+        Some(t.starts[t.at - 1]..t.ends[t.at - 1])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+
+    fn count(self) -> usize {
+        self.0.count()
+    }
+}
+
+impl ExactSizeIterator for TokenRanges<'_, '_> {}
+impl core::iter::FusedIterator for TokenRanges<'_, '_> {}
 impl core::iter::FusedIterator for Tokens<'_, '_> {}
 
 // The classes, as `ucd::WBS` numbers them.
