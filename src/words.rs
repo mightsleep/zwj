@@ -514,14 +514,14 @@ mod wide {
     const LETTER: &[u8] = &[HEBREW, ALETTER, ALETTER_PICT];
     const SPACE: &[u8] = &[WSEG, WSEG_W];
     // What the one before is, and under it, lane by lane, what this one must be for the two to say something.
-    static X: [u8; 64] = table([PLAIN, &[KATAKANA], &[EXTEND_NUM_LET], WORD, LETTER, &[HEBREW], &[NUMERIC], &[HEBREW]]);
-    static Y: [u8; 64] = table([PLAIN, &[KATAKANA], WORD, &[EXTEND_NUM_LET], &[MID_LETTER, MID_NUM_LET, SQ], &[DQ], &[MID_NUM, MID_NUM_LET, SQ], &[SQ]]);
+    static X: [u8; 64] = table([LETTER, &[HEBREW], &[NUMERIC], &[HEBREW], PLAIN, &[KATAKANA], &[EXTEND_NUM_LET], WORD]);
+    static Y: [u8; 64] = table([&[MID_LETTER, MID_NUM_LET, SQ], &[DQ], &[MID_NUM, MID_NUM_LET, SQ], &[SQ], PLAIN, &[KATAKANA], WORD, &[EXTEND_NUM_LET]]);
     // What is asked one by one, and what is tied to the one right before: lanes 3 to 6 over one another.
     static Z: [u8; 64] = table([&[NONE_W], &[CR, LF, NEWLINE], &[EXTEND, ZWJ, FORMAT], &[CR], &[ZWJ], &[WSEG], &[WSEG_W], &[RI]]);
     // In the last lane what a word starts with, which no lane of the other says anything of.
     static W: [u8; 64] = table([&[], &[], &[], &[LF], &[PICT, ALETTER_PICT], SPACE, SPACE, &[HEBREW, ALETTER, ALETTER_PICT, NUMERIC, KATAKANA, EXTEND_NUM_LET, OTHER_LETTER]]);
     /// The lanes of a sign between two of a kind.
-    const SIGNS: __mmask8 = 0x70;
+    const SIGNS: __mmask8 = 0x07;
 
     static ROWS: [u8; WORDS.len() - 2 * BLOCKS] = {
         let mut t = [0; WORDS.len() - 2 * BLOCKS];
@@ -572,7 +572,7 @@ mod wide {
 
         let mut rows = [Row { lead: 0xFF, next: 0, two: false, classes: _mm512_setzero_si512() }; 4];
         let mut leads = [(0xFFu8, _mm512_setzero_si512()); 2];
-        let (mut k1, mut k2, mut was) = (_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512());
+        let (mut k1, mut k2, mut was) = (_mm512_setzero_si512(), _mm256_setzero_si256(), _mm512_setzero_si512());
         let (mut knl, mut first, mut flag) = (Run::default(), 1u64, false);
         for i in 0..bits.len() {
             let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
@@ -667,8 +667,17 @@ mod wide {
             };
             // Two of a kind glued, and a sign after one of its kind; then the sign with one of its kind after.
             let r = _mm512_and_si512(before(x, &mut k1), y);
-            let b = _mm512_and_si512(before(r, &mut k2), x);
-            let glued = _mm512_mask_blend_epi64(SIGNS, r, b);
+            // A chunk waits for the longest way through it, and this is its end. The signs are the lower lanes:
+            // the step after goes over that half alone, with nothing to move, and what comes of it last is
+            // three lanes to put together, not eight.
+            let (signs, kinds, ph) = (_mm512_castsi512_si256(r), _mm512_castsi512_si256(x), _mm512_castsi512_si256(pv));
+            let t = _mm256_or_si256(_mm256_slli_epi64::<1>(signs), k2);
+            let s = _mm256_add_epi64(ph, _mm256_and_si256(t, ph));
+            let top = _mm256_srli_epi64::<63>(signs);
+            k2 = _mm256_mask_or_epi64(top, _mm256_cmplt_epu64_mask(s, ph), top, _mm256_set1_epi64x(1));
+            let b = _mm256_maskz_and_epi64(SIGNS, _mm256_andnot_si256(ph, _mm256_or_si256(t, s)), kinds);
+            let b = _mm_or_si128(_mm256_castsi256_si128(b), _mm256_extracti128_si256::<1>(b));
+            let between = _mm_cvtsi128_si64(_mm_or_si128(b, _mm_unpackhi_epi64(b, b))) as u64;
             // What stands right before, by the bytes it has: CR LF, a ZWJ and a pictograph, two spaces.
             let tied = _mm512_and_si512(_mm512_or_si512(_mm512_sllv_epi64(z, shifts), _mm512_srlv_epi64(was, back)), w);
             was = z;
@@ -685,19 +694,16 @@ mod wide {
                 }
             }
             let free = !(line | nl);
-            let none = _mm512_reduce_or_epi64(_mm512_or_si512(_mm512_and_si512(glued, _mm512_set1_epi64(free as i64)), tied)) as u64;
-            bits[i] = !(pass | none | pairs & free);
+            let none = _mm512_reduce_or_epi64(_mm512_or_si512(_mm512_maskz_and_epi64(!SIGNS, r, _mm512_set1_epi64(free as i64)), tied)) as u64;
+            bits[i] = !(pass | none | (between | pairs) & free);
             // A piece is a word by what it starts with.
             let mut ws = [0u64; 8];
             // SAFETY: eight words to eight words.
             unsafe { _mm512_storeu_si512(ws.as_mut_ptr().cast(), w) };
             like[i] = bits[i] & ws[7];
             // The boundary before the sign between two of a kind: the sign is the last before here that counts.
-            if _mm512_mask_test_epi64_mask(SIGNS, b, b) != 0 {
-                let mut bs = [0u64; 8];
-                // SAFETY: eight words to eight words.
-                unsafe { _mm512_storeu_si512(bs.as_mut_ptr().cast(), b) };
-                let mut m = bs[4] | bs[5] | bs[6];
+            if between != 0 {
+                let mut m = between;
                 while m != 0 {
                     let mut q = 64 * i + m.trailing_zeros() as usize;
                     loop {
