@@ -124,8 +124,9 @@ at, a cluster starts at every code point, and the machine and the words
 are not asked. A text the filter stops is asked less and less often,
 and pays one compare a step. With AVX2 Russian, Korean and Japanese go
 three times as fast as by the words, Chinese nearly so, Arabic twice;
-Hindi, Tamil and Thai as before. With NEON the tests pass under qemu
-and nothing has been timed.
+Hindi, Tamil and Thai as before. With NEON it is a factor of two on
+the first four, one and a half on Arabic, and nothing on the rest: the
+numbers are under the benchmarks.
 
 ## The oracle
 
@@ -242,6 +243,54 @@ Arabic, Tamil and Hindi a chunk in every few holds a mark: with the
 kernel the cost is the branch that tells the two kinds of chunk apart,
 and without it the filter stands aside and the words do the work.
 
+### On ARM
+
+There is no kernel here: the filter by NEON, sixteen bytes a step, and
+the table. Two machines of GitHub's, which are somebody else's
+machines with somebody else's neighbours: a Neoverse-N2 and a virtual
+Apple M1, one run each, from the workflow `bench`. `zwj` is the filter
+and the table, `table` the table alone. A text not seen before, GB/s:
+
+| text | N2: zwj | table | xutf | M1: zwj | table | xutf |
+|---|---|---|---|---|---|---|
+| English | 8.91 | 8.70 | 8.13 | 10.22 | 9.74 | 8.62 |
+| Chinese | 2.14 | 1.18 | 0.90 | 2.66 | 1.32 | 0.87 |
+| Russian | 1.72 | 0.91 | 0.45 | 2.39 | 1.06 | 0.42 |
+| Japanese | 1.66 | 0.81 | 0.59 | 2.23 | 0.93 | 0.57 |
+| Korean | 1.61 | 0.77 | 0.40 | 2.11 | 0.67 | 0.30 |
+| Thai | 1.23 | 1.24 | 0.81 | 1.31 | 1.37 | 0.70 |
+| Arabic | 1.46 | 1.01 | 0.54 | 1.62 | 0.92 | 0.43 |
+| Tamil | 1.06 | 1.06 | 0.60 | 1.22 | 0.83 | 0.45 |
+| Hindi | 0.91 | 0.91 | 0.44 | 0.99 | 0.86 | 0.37 |
+| emoji test | 1.61 | 1.65 | 2.41 | 1.57 | 1.57 | 2.52 |
+
+Short strings, ns a call:
+
+| string | N2: zwj | table | xutf | M1: zwj | table | xutf |
+|---|---|---|---|---|---|---|
+| ASCII, 5 bytes | 10.8 | 10.8 | 6.5 | 8.4 | 8.6 | 6.5 |
+| ASCII, 60 bytes | 15.0 | 15.1 | 9.1 | 11.3 | 11.7 | 6.5 |
+| Czech, 29 bytes | 43.7 | 81.5 | 88.8 | 26.4 | 74.0 | 86.8 |
+| Korean, 26 bytes | 43.7 | 65.0 | 50.4 | 24.8 | 57.4 | 62.2 |
+| Czech, 275 bytes | 217.8 | 391.5 | 817.5 | 148.6 | 310.2 | 821.6 |
+| Hindi, 118 bytes | 215.2 | 174.1 | 225.6 | 142.5 | 127.9 | 239.3 |
+| emoji with ZWJ, 27 bytes | 76.4 | 76.2 | 40.7 | 63.5 | 62.2 | 39.3 |
+| emoji with ZWJ, 50 bytes | 132.7 | 123.7 | 69.0 | 115.1 | 112.4 | 67.1 |
+| a flag and a mark in English, 76 bytes | 71.6 | 71.5 | 30.2 | 54.8 | 50.1 | 28.6 |
+
+The filter is worth a factor of two where marks are rare, and nothing
+where they are not, as with AVX2. English was 5.1 GB/s on both
+machines until the run of ASCII was written for NEON; before that it
+went through eight words of 64 bits and eight multiplications a block,
+which is what a portable vector of 64 bytes comes to on a machine
+whose vectors have sixteen.
+
+Where it loses, here too: the emoji test file, by a factor of 1.5 or
+1.6 to `xutf`, and a short string with an emoji or a flag by 1.6 to 2.4. A
+short string of Hindi is slower with the filter than without it, by a
+tenth on the M1 and a quarter on the N2: the filter is asked, stops at
+the first step, and its tables were loaded for nothing.
+
 ## The API
 
 ```rust
@@ -287,6 +336,125 @@ units of UTF-16 and back, which is what an editor's protocol asks.
 `zwj::utf8` says whether bytes are a text and how long it is in code
 points and in units of UTF-16. `zwj::UNICODE_VERSION` is the Unicode
 the tables are of.
+
+## Words
+
+```rust
+let words = zwj::words("Don't pay 3.50, o\u{308}k?");
+assert!(words.iter().eq(["Don't", " ", "pay", " ", "3.50", ",", " ", "o\u{308}k", "?"]));
+assert!(words.tokens().eq(["Don't", "pay", "3.50", "o\u{308}k"]));
+```
+
+The word boundaries of UAX #29, by its default rules, as a bitmap over
+the bytes of the text: the same `Pieces` the clusters are, so what is
+asked of clusters is asked of words. The pieces are all of the text,
+spaces and signs too. Those that start with a letter or a digit are in a
+second bitmap, and `tokens` reads the two.
+
+| | |
+|---|---|
+| `words(text)` | the pieces; a text of 256 bytes at most asks nothing of the allocator |
+| `words.tokens()`, `token_ranges()` | the pieces that are words, as `&str` or as ranges of bytes |
+| `words.is_word(at)`, `word_bits()` | whether the piece at a byte is a word, and the bitmap of it |
+| `words_in(text, range)` | the words that hold a byte of the range, read from the last place where the rules remember nothing: past a line feed, or at what follows a space |
+| `Room` | the two bitmaps kept for the next text, for many texts longer than 256 bytes |
+
+The rules have no dictionary. Chinese, Japanese and Thai come out a
+piece an ideograph, a run of Katakana, or a syllable with its marks. A
+pictograph is a piece and no word.
+
+### How
+
+The rule looks at the code point before, over whatever is passed over:
+marks, format characters, the bytes of a code point after its first.
+That is an addition: a bit set after a letter is carried through the run
+of what is passed over and lands on the next code point that counts. A
+sign between two letters or two digits is the same addition once more.
+Regional indicators go by twos in a loop that runs only where there are
+any, and what ties a pair by standing right before it, CR LF, a ZWJ and
+a pictograph, two spaces, is a shift by a known length.
+
+With AVX-512 and GFNI the classes of 64 bytes are turned on their side
+by a matrix and a shuffle, eight bits of a class into eight lanes of 64
+bits, and the additions of a step are one instruction over the lanes.
+Elsewhere the classes are eight masks a chunk and the additions are done
+one by one.
+
+The classes come from the bytes: ASCII by a table, the leads of three
+bytes whose every code point is of one class by another, and the rest by
+four rows of 64 classes kept from the chunks before, which a text in one
+script nearly always has.
+
+### How fast
+
+Zen 5 with AVX-512, a megabyte of each text, GB/s of its UTF-8. `zwj`
+makes the two bitmaps and counts the pieces; with its words walked,
+every token is read as a range. Lucene is the `StandardTokenizer` of
+10.6.1 on OpenJDK 21, over a `String` already in memory, the best round
+after twenty to warm; ICU4C is 78.3, its break iterator over UTF-8 in
+the root locale; ICU4X is 2.3 by rules alone.
+
+| text | zwj | zwj, its words walked | zwj without AVX-512 | Lucene | ICU4C | ICU4X | unicode-segmentation | bstr |
+|---|---|---|---|---|---|---|---|---|
+| English | 5.47 | 2.14 | 3.52 | 0.16 | 0.09 | 0.16 | 0.19 | 0.05 |
+| Russian | 4.01 | 2.30 | 2.78 | 0.27 | 0.11 | 0.27 | 0.23 | 0.07 |
+| Arabic | 3.02 | 1.58 | 2.08 | 0.21 | 0.10 | 0.17 | 0.14 | 0.04 |
+| Korean | 4.83 | 2.56 | 2.99 | 0.33 | 0.06 | 0.27 | 0.29 | 0.06 |
+| Hindi | 3.94 | 2.32 | 2.83 | 0.32 | 0.13 | 0.28 | 0.21 | 0.06 |
+| Tamil | 4.05 | 2.30 | 2.83 | 0.30 | 0.14 | 0.27 | 0.20 | 0.06 |
+| Chinese | 4.39 | 1.75 | 2.99 | 0.20 | 0.03 | 0.17 | 0.19 | 0.05 |
+| Japanese | 3.40 | 1.51 | 2.52 | 0.20 | 0.02 | 0.18 | 0.17 | 0.05 |
+| Thai | 4.29 | 1.73 | 2.99 | 0.28 | 0.06 | 0.22 | 0.16 | 0.05 |
+| emoji test | 2.37 | 1.45 | 1.69 | 0.25 | 0.14 | 0.19 | 0.33 | 0.07 |
+
+ICU4C asks a dictionary in Chinese, Japanese and Thai, which is other
+work than the rules and is why it is slow there; Lucene and ICU4X by
+rules do not.
+
+How many words each finds:
+
+| text | words: zwj | Lucene | ICU4C | ICU4X |
+|---|---|---|---|---|
+| English | 58900 | 58900 | 58900 | 58899 |
+| Russian | 25615 | 25615 | 25615 | 25595 |
+| Arabic | 41869 | 41869 | 41869 | 41850 |
+| Korean | 9625 | 9625 | 10174 | 9604 |
+| Hindi | 18508 | 18508 | 18508 | 12760 |
+| Tamil | 42658 | 42658 | 42658 | 32069 |
+| Chinese | 24198 | 24197 | 18482 | 12001 |
+| Japanese | 45073 | 45073 | 33202 | 17597 |
+| Thai | 49122 | 18725 | 26198 | 18724 |
+| emoji test | 59253 | 64467 | 59253 | 59221 |
+
+Lucene finds the words `zwj` finds, to the word, in seven of the ten
+texts: it has one fewer in Chinese, gives the emoji as tokens, and keeps
+a run of Thai whole where the rules make every syllable a piece. ICU4C
+agrees to the word in English, Russian, Arabic, Hindi, Tamil and the
+emoji test, and goes its own way where it asks a dictionary, Korean
+among them. ICU4X by rules has the same pieces in those texts and calls
+fewer of them words: twenty or so in most, a third in Hindi and a
+quarter in Tamil.
+
+Without AVX-512 the same machine takes 85 cycles a chunk of 64 bytes in
+English against 54 with it. On a Neoverse-N2 it is 208 cycles in
+English, 317 in Russian, 360 in Japanese; on a virtual Apple M1 about 40
+ns a chunk in English, which is 1.6 GB/s.
+
+A short text, ns a call on Zen 5: 23 for eight bytes of English, 27 for
+64, 34 for eight bytes of Russian, 79 for 64.
+
+### What did not work
+
+- A table of 256 classes by the first byte with NEON: a chain of four
+  lookups, a tenth slower on the M1.
+- A short way for chunks where nothing is passed over, with the rule
+  done in the vector and two masks out for eight. A fifth faster in
+  English and Russian on Zen 5 and a tenth slower in Hindi, Thai and
+  Japanese; on a Neoverse-V3 no gain at all. Half the instructions and a
+  fifth of the cycles: the kernel waits on its chain, not on its work.
+- The state between chunks packed into one word of bits. Right, and 14
+  cycles a chunk slower: taking the bits out and putting them back costs
+  more than the carries did.
 
 ## Running it
 
@@ -460,8 +628,18 @@ goes three times as fast as by the words.
 
 **NEON has it in one instruction.** `tbl` over four registers is a
 table of 64, and an index past the table gives zero, so a table of 128
-is two lookups ored. Benchmarked on an x86 notebook under qemu, so not
-benchmarked.
+is two lookups ored. Written on an x86 notebook and tuned under qemu
+by counting instructions, as there was nothing to time it on; the
+first run on a Neoverse agreed with the counts in direction and
+overshot them in size.
+
+**A vector of 64 bytes on a machine that has sixteen.** The run of
+ASCII went by hakmem's portable lanes, which on aarch64 are eight
+words in general registers and a multiplication each to make the
+bitmask. It is the right code for a machine with nothing, and on x86
+the bitmask is one instruction. NEON has no bitmask to give, so it is
+not asked for one: the four vectors of a block are ored and asked once
+whether any byte is other. English 5.1 to 8.9 GB/s on a Neoverse-N2.
 
 **More steps a call is not faster.** A run of eight steps in one call
 took the ASCII between two accents away from the path that does ASCII
@@ -546,7 +724,10 @@ A release: the crate depends on a [hakmem](https://github.com/mightsleep/hakmem)
 that is not out yet. Streaming with the state carried between calls. A
 kernel for NEON and for AVX2: other machines go by the table, with
 the kernel's filter asked first. The
-kernel written on hakmem rather than on raw intrinsics. On aarch64
-the tests pass under qemu, and nothing has been timed there. Word,
-sentence and line breaks are the same kind of machine and are not
-planned yet.
+kernel written on hakmem rather than on raw intrinsics, and hakmem's
+lanes of 64 bytes by NEON, so that the run of ASCII need not be
+written here by hand. Sentence
+and line breaks are the same kind of machine as the words and are not
+planned yet. Of the words: a count that makes no bitmaps, the tokens
+from the last to the first, a bit for the pictographs, and the end of a
+text without AVX-512, which is still read a byte at a time.
