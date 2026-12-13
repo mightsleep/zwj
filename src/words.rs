@@ -610,15 +610,23 @@ mod wide {
                 }
                 load(&classes)
             };
+            // What the lanes wait for, asked of the classes by compares: it is ready before the lanes are.
+            const { assert!(CR == 1 && LF == 2 && NEWLINE == 3 && EXTEND == 4 && ZWJ == 5 && FORMAT == 6) };
+            let later = _mm512_cmpeq_epi8_mask(c, at(NONE_W));
+            let mut nl = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(c, at(CR)), at(3));
+            let mut over = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(c, at(EXTEND)), at(3));
             let c = _mm512_permutexvar_epi8(rev, c);
             let (mut x, mut y, mut z, mut w) = (planes(c, tx), planes(c, ty), planes(c, tz), planes(c, tw));
             // What no row kept has: one by one, a bit into every lane that says something of its class.
             let (mut new, mut new_lead) = (0, false);
             while left != 0 {
                 let p = 64 * i + left.trailing_zeros() as usize;
-                let bit = _mm512_set1_epi64((left & left.wrapping_neg()) as i64);
+                let low = left & left.wrapping_neg();
+                let bit = _mm512_set1_epi64(low as i64);
                 left &= left - 1;
                 let k = class_w(bytes, p) as usize;
+                if matches!(k as u8, CR | LF | NEWLINE) { nl |= low; }
+                if matches!(k as u8, EXTEND | ZWJ | FORMAT) { over |= low; }
                 x = _mm512_mask_or_epi64(x, X[k], x, bit);
                 y = _mm512_mask_or_epi64(y, Y[k], y, bit);
                 z = _mm512_mask_or_epi64(z, Z[k], z, bit);
@@ -645,7 +653,6 @@ mod wide {
             let mut zs = [0u64; 8];
             // SAFETY: eight words to eight words.
             unsafe { _mm512_storeu_si512(zs.as_mut_ptr().cast(), z) };
-            let (later, nl, over) = (zs[0], zs[1], zs[2]);
             // What is passed over, but for what starts a line: that is a code point as any other, of no class.
             let line = after(nl, later, &mut knl) | core::mem::take(&mut first);
             let pass = later | over & !line;
