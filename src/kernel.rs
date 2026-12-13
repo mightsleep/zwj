@@ -61,6 +61,8 @@ pub struct Tables {
     props: Vec<[u8; 64]>,
     /// The filter: a slot's interval of the next byte, its first and its length less one.
     lo: [u8; 128], len: [u8; 128],
+    /// The same for the filter of a machine without the kernel, which tells a few code points by their bytes.
+    narrow_lo: [u8; 128], narrow_len: [u8; 128],
     /// The pictographs of U+2000..2FFF and U+1F000..1FFFF: a block's row, and the rows.
     pict_a: [u8; 128], pict_b: [u8; 128], pict_rows: [u8; 384],
     /// The bytes of ZWJ and of a variation selector, which are told by their bytes.
@@ -94,7 +96,7 @@ fn fit<L: Copy + Ord>(by: &BTreeMap<L, Vec<u8>>) -> (BTreeMap<L, u8>, [Option<(L
 impl Tables {
     /// The tables of the filter, as `src/filter.bin` has them for a machine without the kernel.
     pub fn filter_bytes(&self) -> Vec<u8> {
-        [&self.g[..], &self.v, &self.lo, &self.len].concat()
+        [&self.g[..], &self.v, &self.narrow_lo, &self.narrow_len].concat()
     }
 
     /// From the tables of the classifier, which know every code point's class by name.
@@ -175,21 +177,35 @@ impl Tables {
         // The filter. What a chunk gone the fast way may not have: what sticks, and what needs a partner
         // that the starts do not give. Of a key one interval of the next byte, which may go around the end
         // of the block: on past 0xBF and back at 0x80 after 192 bytes that no later byte is.
-        let mut sets: BTreeMap<(u8, u8), Vec<u8>> = BTreeMap::new();
-        for c in 0x80..0x110000 {
-            if left(c) || matches!(p[c].gcb, "Prepend" | "L" | "V" | "T" | "Regional_Indicator") {
-                sets.entry(key(c)).or_default().push((if c < 0x10000 { c & 63 } else { c >> 6 & 63 }) as u8);
+        // Twice: the kernel's own, of every such code point, and those of the filter without the kernel,
+        // which a compare of bytes tells a few code points for, so that the interval need not reach them.
+        let intervals = |narrow: bool| {
+            let mut sets: BTreeMap<(u8, u8), Vec<u8>> = BTreeMap::new();
+            for c in 0x80..0x110000 {
+                let stop = left(c) || matches!(p[c].gcb, "Prepend" | "L" | "V" | "T" | "Regional_Indicator");
+                let told = c < 0x800 && crate::filter::told(0xC0 | (c >> 6) as u8, 0x80 | (c & 63) as u8);
+                assert!(stop || !told, "U+{c:04X} is told by its bytes");
+                if stop && !(narrow && told) {
+                    sets.entry(key(c)).or_default().push((if c < 0x10000 { c & 63 } else { c >> 6 & 63 }) as u8);
+                }
             }
-        }
-        let (mut lo, mut len) = ([0u8; 128], [0u8; 128]);
-        for (&k, x) in &mut sets {
-            x.dedup();
-            let n = x.len();
-            let gap = (0..n).max_by_key(|&i| (x[(i + 1) % n] + 64 - x[i]) % 64).unwrap();
-            let (first, span) = (x[(gap + 1) % n], (x[gap] + 64 - x[(gap + 1) % n]) % 64);
-            assert_eq!(v[slot(k)], k.0);
-            lo[slot(k)] = 0x80 | first;
-            len[slot(k)] = if first + span < 64 { span } else { span + 192 };
+            let (mut lo, mut len) = ([0u8; 128], [0u8; 128]);
+            for (&k, x) in &mut sets {
+                x.dedup();
+                let n = x.len();
+                let gap = (0..n).max_by_key(|&i| (x[(i + 1) % n] + 64 - x[i]) % 64).unwrap();
+                let (first, span) = (x[(gap + 1) % n], (x[gap] + 64 - x[(gap + 1) % n]) % 64);
+                assert_eq!(v[slot(k)], k.0);
+                lo[slot(k)] = 0x80 | first;
+                len[slot(k)] = if first + span < 64 { span } else { span + 192 };
+            }
+            (lo, len)
+        };
+        let ((lo, len), (narrow_lo, narrow_len)) = (intervals(false), intervals(true));
+        // What is left of a lead that has code points told by its bytes is the one run written down with it.
+        for &(lead, _, [first, last]) in &crate::filter::TOLD {
+            let s = slot((lead, 0));
+            assert_eq!((narrow_lo[s], narrow_len[s]), (first, last - first), "the run the interval keeps of {lead:02X}");
         }
         // The pictographs of the two pages that have nearly all of them: a row a block of 64, and the rows
         // that differ are few. A block's byte gives its row, the row and three bits of the last byte a byte
@@ -210,7 +226,7 @@ impl Tables {
         assert_eq!(rest, [0xA9, 0xAE, 0x3030, 0x303D, 0x3297, 0x3299], "the pictographs that live elsewhere");
         let bits = |f: &dyn Fn(usize) -> bool| { let mut b = vec![0u8; 0x110000 / 8 + 1]; for c in (0..0x110000).filter(|&c| f(c)) { b[c >> 3] |= 1 << (c & 7); } b };
         Tables {
-            g, v, h, props, lo, len, pict_a, pict_b, pict_rows, zwj, vs,
+            g, v, h, props, lo, len, narrow_lo, narrow_len, pict_a, pict_b, pict_rows, zwj, vs,
             cp_gext: bits(&|c| p[c].gcb == "Extend"), cp_pict: bits(&|c| p[c].pict), cp_ctrl: bits(&|c| c >= 0x80 && p[c].gcb == "Control"),
         }
     }
@@ -526,6 +542,25 @@ unsafe fn whole(k: &K, seen: &mut Seen, p: *const u8, carried: u64) -> u64 {
     }
 }
 
+/// The code points the filter stopped, less those of the leads of [`crate::filter::TOLD`] that it stopped
+/// for nothing: of such a lead the code points the rules look at are two runs, written out here, and the
+/// kernel's interval is the one that reaches over both and the Arabic digits or the comma between them.
+/// Asked of a chunk the filter stopped and of no other: a compare more in every chunk costs a text of
+/// English a tenth of its speed, and here it costs a text of Kurdish nothing it had.
+#[inline(always)]
+unsafe fn precise(stops: u64, v0: __m512i, v1: __m512i) -> u64 {
+    const { assert!(matches!(crate::filter::TOLD, [(0xD8, [0x80, 0x85], [0x90, 0x9A]), (0xD9, [0xB0, 0xB0], [0x8B, 0x9F])])) };
+    unsafe {
+        let b = |x: u8| _mm512_set1_epi8(x as i8);
+        let either = _mm512_mask_cmpeq_epi8_mask(stops, _mm512_and_si512(v0, b(0xFE)), b(0xD8));
+        if either == 0 { return stops; }
+        let first = _mm512_mask_cmpeq_epi8_mask(either, v0, b(0xD8));
+        let within = |m: u64, lo: u8, hi: u8| _mm512_mask_cmple_epu8_mask(_mm512_mask_cmpge_epu8_mask(m, v1, b(lo)), v1, b(hi));
+        let real = _mm512_mask_cmplt_epu8_mask(first, v1, b(0x86)) | within(first, 0x90, 0x9A) | _mm512_mask_cmpeq_epi8_mask(either & !first, v1, b(0xB0)) | within(either & !first, 0x8B, 0x9F);
+        stops & !(either & !real)
+    }
+}
+
 /// The code points the filter stopped in a chunk, asked one by one: the marks among them that stick, or
 /// nothing where one of them is more than a mark, a linker or a jamo or what else the gate is for. A mark
 /// after a control does not stick, which is asked of the code point before it. Inlined: a call would have
@@ -597,7 +632,9 @@ unsafe fn chunk(k: &K, seen: &mut Seen, p: *const u8) -> u64 {
             // A few stopped, and each a mark that sticks and no more than that: a mark or two in a line of
             // Arabic. Their boundaries are taken away and the chunk is as one let through, whatever blocks
             // it has: nothing here is kept from chunk to chunk, and no chunk that needs what is kept comes
-            // here.
+            // here. More than a few may be the digits that the interval of an Arabic lead reaches over,
+            // a table of numbers in Kurdish: asked again by the bytes, and then there are few or none.
+            let stops = if stops.count_ones() <= SPARSE { stops } else { precise(stops, v0, v1) };
             if stops.count_ones() <= SPARSE {
                 if let Some(gone) = sparse(k, p, stops) {
                     seen.odd = 0; seen.fast = true;
@@ -701,8 +738,7 @@ pub unsafe fn calm(t: &Tables, text: &[u8], enough: usize, bounds: &mut [u64]) -
         let b = |x: u8| _mm512_set1_epi8(x as i8);
         let two = |a: &[u8; 128]| [_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(a.as_ptr().add(64).cast())];
         let (g, v, lo, len) = (_mm512_loadu_si512(t.g.as_ptr().cast()), two(&t.v), two(&t.lo), two(&t.len));
-        // A chunk asked: the bytes of the answer, zero where a code point is stopped, and the starts of its
-        // code points.
+        // A chunk asked: the code points stopped, a bit at the lead, and the starts of its code points.
         let ask = |c: usize| {
             let at = 64 * c as isize;
             let (before, v0, v1, v2) = (from(at - 1), from(at), from(at + 1), from(at + 2));
@@ -713,20 +749,19 @@ pub unsafe fn calm(t: &Tables, text: &[u8], enough: usize, bounds: &mut [u64]) -
             let of = |t: &[__m512i; 2]| _mm512_permutex2var_epi8(t[0], slot, t[1]);
             let stopped = _mm512_or_si512(_mm512_subs_epu8(_mm512_sub_epi8(last, of(&lo)), of(&len)), _mm512_xor_si512(of(&v), v0));
             let crlf = _mm512_testn_epi8_mask(_mm512_or_si512(_mm512_xor_si512(before, b(13)), _mm512_xor_si512(v0, b(10))), b(0xFF));
-            (stopped, _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf)
+            (_mm512_testn_epi8_mask(stopped, b(0xFF)), _mm512_cmpgt_epi8_mask(v0, b(0xBF)) & !crlf)
         };
         let chunks = text.len().div_ceil(64);
         for c in 0..chunks {
-            let (stopped, starts) = ask(c);
+            let (stops, starts) = ask(c);
             bounds[c] = starts;
-            if _mm512_testn_epi8_mask(stopped, b(0xFF)) != 0 {
+            if stops != 0 {
                 // The answer is a bit a byte already: where the first is, and not only that there is one. And
                 // how many, of this chunk and of those after it while the caller still asks.
-                let stops = _mm512_testn_epi8_mask(stopped, b(0xFF));
                 let mut count = stops.count_ones() as usize;
                 for c in c + 1..chunks {
                     if count > enough { break; }
-                    count += _mm512_testn_epi8_mask(ask(c).0, b(0xFF)).count_ones() as usize;
+                    count += ask(c).0.count_ones() as usize;
                 }
                 let fours = (0..chunks).map(|c| _mm512_cmpge_epu8_mask(from(64 * c as isize), b(0xF0)).count_ones() as usize).sum();
                 return Some((fours, 64 * c + stops.trailing_zeros() as usize, count));

@@ -386,3 +386,30 @@ fn a_short_text_stopped_late_has_its_clusters() {
         }
     }
 }
+
+/// The two Arabic leads whose intervals reach over the digits and the comma: every two of their code points
+/// by turns, a line of each, so that a chunk has many that the filter stops and the kernel asks again by
+/// the bytes which of them it stopped for something. The short way, the long, and the way without the kernel.
+#[test]
+fn arabic_digits_among_marks_are_told_from_them() {
+    let (long, short) = (segmenter(), Segmenter::with(Tables::from_bytes(&table_bytes(&props()))));
+    let all: Vec<char> = (0x600..0x680).filter_map(char::from_u32).collect();
+    let mut text = String::new();
+    for &a in &all {
+        for &b in &all {
+            for _ in 0..6 { text.push(a); text.push(b); }
+            text.push_str(" \u{661}\u{662}\u{663}\u{60c} ");
+        }
+        text.push('\n');
+    }
+    assert!(long.clusters(&text).offsets().eq(text.grapheme_indices(true).map(|w| w.0)));
+    // And by the table with the filter of a machine without the kernel, which tells them by a compare.
+    let filtered = Segmenter::with(Tables::from_bytes(&table_bytes(&props()))).portable().filtered().short_below(0);
+    assert!(filtered.clusters(&text).offsets().eq(text.grapheme_indices(true).map(|w| w.0)));
+    for line in text.lines() {
+        for part in line.as_bytes().chunks(240) {
+            let part = std::str::from_utf8(part).unwrap_or_else(|e| std::str::from_utf8(&part[..e.valid_up_to()]).unwrap());
+            assert!(short.clusters(part).offsets().eq(part.grapheme_indices(true).map(|w| w.0)), "{part:?}");
+        }
+    }
+}
