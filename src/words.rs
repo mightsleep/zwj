@@ -83,7 +83,7 @@ impl<'a> Words<'a> {
     /// assert!(words.tokens().eq(["Don't", "pay", "3.50", "ok"]));
     /// ```
     pub fn tokens(&self) -> Tokens<'_, 'a> {
-        Tokens { words: self, word: 0, left: self.like.first().copied().unwrap_or(0) }
+        Tokens { text: self.pieces.text(), bits: self.pieces.bits(), like: &self.like, word: 0, run: Run::default(), starts: [0; KEPT], ends: [0; KEPT], at: 0, started: 0, ended: 0 }
     }
 
     /// Whether the piece that starts at byte `at` is a word. False where no piece starts.
@@ -98,36 +98,94 @@ impl<'a> Words<'a> {
     }
 }
 
+/// How many words of the bitmaps are read at once for the words of a text, and how many starts and ends
+/// are kept of them: one of each for a byte, a start left over whose end is yet to come, and room for the
+/// sixteen that are written whether they are there or not.
+const AHEAD: usize = 4;
+const KEPT: usize = 1 + 64 * AHEAD + 16;
+
 /// The pieces of a text that are words, from first to last: [`Words::tokens`].
+///
+/// A word ends at the first start of a piece after its own, which is the addition of the kernel once
+/// more: a bit at every start of a word, passed over what starts no piece. So the starts are one bitmap
+/// and the ends another, and the two are read a few words at once into two lists, whose `k`th are a
+/// word. Reading a list asks nothing of what the text is; walking the bits a word at a time would guess
+/// at every word of the bitmap how many it has, and guess wrong.
 #[derive(Debug, Clone)]
 pub struct Tokens<'w, 'a> {
-    words: &'w Words<'a>,
+    text: &'a str,
+    bits: &'w [u64],
+    like: &'w [u64],
+    /// The word of the bitmaps to read next, and what the addition hands it.
     word: usize,
-    left: u64,
+    run: Run,
+    starts: [usize; KEPT],
+    ends: [usize; KEPT],
+    /// The word to give next, and how many starts and ends are in the lists.
+    at: usize,
+    started: usize,
+    ended: usize,
+}
+
+/// Where the bits of `m` are, after the `n` of `out`: the first sixteen written without asking how many
+/// there are, as most often there are fewer.
+#[inline(always)]
+fn places(out: &mut [usize; KEPT], n: &mut usize, base: usize, mut m: u64) {
+    let count = m.count_ones() as usize;
+    let mut place = || { let p = base + m.trailing_zeros() as usize; m &= m.wrapping_sub(1); p };
+    let first: &mut [usize; 16] = out[*n..].first_chunk_mut().unwrap();
+    for o in first.iter_mut().take(8) { *o = place(); }
+    if count > 8 {
+        for o in first.iter_mut().skip(8) { *o = place(); }
+        for o in out[*n..][16..count.max(16)].iter_mut() { *o = place(); }
+    }
+    *n += count;
+}
+
+impl Tokens<'_, '_> {
+    /// Reads on in the bitmaps until a word is in the lists. False at the end of the text.
+    #[inline(never)]
+    fn more(&mut self) -> bool {
+        // A start whose end is not read yet stays, the first of the lists.
+        self.starts.copy_within(self.at..self.started, 0);
+        (self.at, self.started, self.ended) = (0, self.started - self.at, 0);
+        // The text ends a piece too: a bit past its last byte, in a word the bitmaps may not have.
+        let last = self.text.len() / 64;
+        while self.ended == 0 && self.word <= last {
+            for w in self.word..(self.word + AHEAD).min(last + 1) {
+                let bits = self.bits.get(w).copied().unwrap_or(0) | ((w == last) as u64) << (self.text.len() % 64);
+                let like = self.like.get(w).copied().unwrap_or(0);
+                places(&mut self.starts, &mut self.started, 64 * w, like);
+                places(&mut self.ends, &mut self.ended, 64 * w, after(like, !bits, &mut self.run));
+            }
+            self.word = (self.word + AHEAD).min(last + 1);
+        }
+        self.ended != 0
+    }
 }
 
 impl<'a> Iterator for Tokens<'_, 'a> {
     type Item = &'a str;
 
+    #[inline]
     fn next(&mut self) -> Option<&'a str> {
-        while self.left == 0 {
-            self.word += 1;
-            self.left = *self.words.like.get(self.word)?;
-        }
-        let (bit, bits, text) = (self.left.trailing_zeros() as usize, self.words.pieces.bits(), self.words.pieces.text());
-        self.left &= self.left - 1;
-        // Where the piece ends: the next start, in this word of the bitmap or in one after it.
-        let mut w = self.word;
-        let mut rest = bits[w] >> bit >> 1 << bit << 1;
-        while rest == 0 && w + 1 < bits.len() {
-            w += 1;
-            rest = bits[w];
-        }
-        let end = if rest == 0 { text.len() } else { 64 * w + rest.trailing_zeros() as usize };
-        Some(&text[64 * self.word + bit..end])
+        if self.at == self.ended && !self.more() { return None; }
+        let k = self.at;
+        self.at += 1;
+        Some(&self.text[self.starts[k]..self.ends[k]])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.started - self.at + self.like.get(self.word..).map_or(0, |l| l.iter().map(|w| w.count_ones() as usize).sum());
+        (n, Some(n))
+    }
+
+    fn count(self) -> usize {
+        self.size_hint().0
     }
 }
 
+impl ExactSizeIterator for Tokens<'_, '_> {}
 impl core::iter::FusedIterator for Tokens<'_, '_> {}
 
 // The classes, as `ucd::WBS` numbers them.
@@ -271,7 +329,7 @@ fn class_at(b: &[u8], p: usize) -> u8 {
 }
 
 /// What an addition hands the next chunk: the bit moved out of the top, and the carry.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct Run { top: u64, carry: bool }
 
 /// For every bit of `x`, the first byte after it that is not passed over: where the next code point that

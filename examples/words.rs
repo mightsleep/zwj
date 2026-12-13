@@ -30,7 +30,8 @@ fn main() {
         let name = std::path::Path::new(&f).file_stem().unwrap().to_string_lossy().into_owned();
         let ways: [&mut dyn FnMut() -> usize; 6] = [
             &mut || zwj::words(black_box(text)).len(),
-            &mut || zwj::words(black_box(text)).tokens().count(),
+            // Their bytes, as their count is known without a walk.
+            &mut || zwj::words(black_box(text)).tokens().map(|t| t.len()).sum(),
             &mut || rules.segment_str(black_box(text)).count(),
             &mut || auto.segment_str(black_box(text)).count(),
             &mut || black_box(text).split_word_bounds().count(),
