@@ -349,6 +349,32 @@ fn after(x: u64, pass: u64, k: &mut Run) -> u64 {
 #[derive(Default)]
 struct Kept { nl: Run, tied: [u64; 4], letter: Run, hebrew: Run, digit: Run, katakana: Run, joiner: Run, in_word: Run, in_number: Run, in_hebrew: Run, flag: bool }
 
+/// How many chunks went the short way.
+pub static SHORT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// What a chunk where nothing is passed over needs of a class: one of sixteen, and the top bit for a chunk
+/// that is not such. By `c ^ c >> 2` of the bits of the class, which no two classes share in its low six.
+const CODE: [u8; 64] = {
+    let mut t = [0x80u8; 64];
+    let of: [(u8, u8); 19] = [
+        (0, 0), (N, 0), (X | B, 0), (L, 1), (L | B, 1), (L | A, 2), (D, 3), (B, 4), (A | B, 5), (L | A | B, 6),
+        (S | A | B | D, 7), (S, 8), (S | A, 9), (S | B, 10), (S | A | B, 11), (N | A, 12), (N | B, 13), (A, 14), (X, 15),
+    ];
+    let mut i = 0;
+    while i < of.len() { t[((of[i].0 ^ of[i].0 >> 2) & 63) as usize] = of[i].1; i += 1; }
+    t
+};
+/// What a code point is to the one after it: a letter, a digit, Katakana, a joiner, Hebrew, CR, a space.
+const IS: [u8; 16] = [0, 1, 1 | 16, 2, 4, 8, 0, 0, 0, 0, 0, 0, 32, 0, 64, 0];
+/// What it takes on its left, and in the top bit whether a piece that starts with it is a word.
+const TAKES: [u8; 16] = [0, 0x8B, 0x8B, 0x8B, 0x8C, 0x8F, 0x80, 16, 0, 0, 0, 0, 0, 32, 64, 0];
+/// What a sign lets through from its left to its right.
+const LETS: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 3, 16, 1, 2, 3, 0, 0, 0, 0];
+
+/// What a chunk where nothing is passed over hands the next: its vectors, for their last bytes.
+#[derive(Clone, Copy)]
+struct Plain<V> { code: V, t: V, is: V, e: V, e1: V, e2: V, cont: V }
+
 #[inline(always)]
 fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
     let mut k = Kept::default();
@@ -361,7 +387,13 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
     // And two leads of three bytes kept, each with the classes under it by the byte after: Hangul past its
     // whole leads, the kana.
     let mut leads = [(0xFFu8, at(YET)); 2];
-    for i in 0..bits.len() {
+    let code_of = I::U8x64::load(cpu, &CODE);
+    let mut f = Plain { code: at(15), t: at(15), is: at(0), e: at(0), e1: at(0), e2: at(0), cont: at(0) };
+    // Whether the chunk before had nothing passed over, and whether it went the short way. And how this
+    // one goes: 0 as it comes, 1 said again from nothing and kept quiet, 2 the long way with no asking.
+    let (mut clean, mut short, mut mode, mut i) = (false, false, 0u8, 0usize);
+    let (mut wait, mut pause) = (0u32, 0u32);
+    while i < bits.len() {
         // The classes of what was looked up one by one, a bit a code point.
         let (mut one, mut yet) = ([0u64; 8], 0u64);
         let v = if 64 * i + 66 <= bytes.len() {
@@ -429,6 +461,67 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
             }
             I::U8x64::load(cpu, &classes)
         };
+        if !cfg!(nofast) && mode == 0 && wait > 0 {
+            // After chunks that were not such, a while of not asking, longer each time.
+            wait -= 1;
+            clean = false;
+        } else if !cfg!(nofast) && mode == 0 {
+            let mut dirty = yet != 0;
+            if !dirty {
+            let back = |x: I::U8x64, was: I::U8x64, n: usize| was.concat_shift(x, 64 - n);
+            let full = code_of.permute(v.xor(v.shr(2)));
+            let cont = full.cmp_eq(at(15));
+            // The code of a code point on all its bytes: a step of one, a step of two.
+            let t = full.blend(back(full, f.code, 1), cont);
+            let u = t.blend(back(t, f.t, 2), t.cmp_eq(at(15)));
+            let is = u.lut16(IS);
+            let before = back(is, f.is, 1);
+            let takes = full.lut16(TAKES);
+            let glued = before.and(takes).and(at(0x7F));
+            // A sign that has its kind on the left says so on its last byte, for the one after it.
+            let e = before.and(full.lut16(LETS));
+            let e1 = e.or(back(e, f.e, 1).and(cont));
+            let e2 = e1.or(back(e1, f.e1, 2).and(cont).and(back(cont, f.cont, 1)));
+            let between = back(e2, f.e2, 1).and(is).and(at(1 | 2 | 16));
+            f = Plain { code: full, t, is, e, e1, e2, cont };
+            let free = glued.or(between).cmp_eq(at(0)).cmp_gt(full.cmp_ge(at(15)));
+            let m1 = free.to_bitmask();
+            let m2 = takes.and(free).or(between.add(at(0x7F))).or(full).to_bitmask();
+            let rare = m2 & !m1;
+            dirty = rare != 0 && full.to_bitmask() != 0;
+            if !dirty && clean {
+                let mut b = m1;
+                if rare != 0 {
+                    // The boundary before the sign: the nearest one below, which a subtraction finds once
+                    // the masks are turned round.
+                    // Every code point stands in the way, a boundary or not.
+                    let leads = !cont.to_bitmask();
+                    let (o, r) = (leads.reverse_bits(), rare.reverse_bits());
+                    b &= !((o.wrapping_sub(r << 1) ^ o) & o).reverse_bits();
+                    if rare & leads & leads.wrapping_neg() != 0 {
+                        let mut q = 64 * i - 1;
+                        while bytes[q] & 0xC0 == 0x80 { q -= 1; }
+                        bits[q / 64] &= !(1 << (q % 64));
+                    }
+                }
+                bits[i] = b;
+                like[i] = m1 & m2;
+                if cfg!(stat) { SHORT.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
+                short = true;
+                i += 1;
+                continue;
+            }
+            }
+            if dirty { pause = if clean { 0 } else { (2 * pause + 1).min(15) }; wait = pause; } else { pause = 0; }
+            clean = !dirty;
+            if short {
+                // The long way knows nothing of the chunks that went the short one: the last of them is
+                // said again from nothing, which is all its end depends on.
+                (short, mode, k) = (false, 1, Kept::default());
+                i -= 1;
+                continue;
+            }
+        }
         // A mask a bit of the classes; what was looked up one by one has its bits beside.
         let bit = |k: u32| v.and(at(1 << k)).cmp_eq(at(1 << k)).to_bitmask() & !yet | one[k as usize];
         let (l, d, o, n, s, a, b, x) = (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7));
@@ -477,11 +570,18 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         let back = |now: u64, was: u64, by: u32| now << by | was >> (64 - by);
         let wide_space = back(wseg, wseg_, 3) & back(later, later_, 2) & back(later, later_, 1);
         let tied = back(cr, cr_, 1) & lf | back(zwj, zwj_, 3) & pict | (back(wseg, wseg_, 1) | wide_space) & wseg;
+        if mode == 1 { (mode, i) = (2, i + 1); continue; }
+        mode = 0;
         bits[i] = !pass & !tied & (line | nl | !glued);
         // A piece is a word by what it starts with.
         like[i] = bits[i] & (plain | katakana | joiner | other_letter);
         // The boundary before the sign between two of a kind: the sign is the last before here that counts.
         let mut b = between;
+        if !cfg!(nohq) {
+            let (o, r) = ((!pass).reverse_bits(), between.reverse_bits());
+            bits[i] &= !((o.wrapping_sub(r << 1) ^ o) & o).reverse_bits();
+            b &= !pass & pass.wrapping_add(1);
+        }
         while b != 0 {
             let mut q = 64 * i + b.trailing_zeros() as usize;
             loop {
@@ -492,6 +592,7 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
             bits[q / 64] &= !(1 << (q % 64));
             b &= b - 1;
         }
+        i += 1;
     }
 }
 
