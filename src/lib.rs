@@ -2,8 +2,8 @@
 //!
 //! A text is cut into [`Pieces`] by a bitmap, a bit at the byte where each piece starts, and what is asked
 //! of a text in clusters or in lines is asked of the bitmap: how many there are, where the fifth starts,
-//! which one a byte is in, where a cursor goes next. [`clusters`] cuts a text into its clusters, [`lines`]
-//! into its lines and [`chars`] into its code points; [`utf16`] tells an offset in bytes from one in units
+//! which one a byte is in, where a cursor goes next. [`clusters`] cuts a text into its clusters, [`words`]
+//! into its words, [`lines`] into its lines and [`chars`] into its code points; [`utf16`] tells an offset in bytes from one in units
 //! of UTF-16 and back; [`utf8`] says whether bytes are a text, for one that comes as bytes.
 //!
 //! With AVX-512 (VBMI and BITALG) and BMI2 the clusters are found by a kernel that passes the bytes 64 a
@@ -50,11 +50,13 @@ mod clusters;
 mod lines;
 mod pieces;
 pub mod utf8;
+mod words;
 
 pub use chars::{Chars, Utf16, chars, utf16};
 pub use clusters::{Clusters, Segmenter, clusters};
 pub use lines::{Lines, lines};
 pub use pieces::{Indices, Iter, Pieces};
+pub use words::{Words, words};
 
 /// The version of Unicode the tables are of.
 pub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);

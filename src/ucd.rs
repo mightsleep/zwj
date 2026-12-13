@@ -135,3 +135,32 @@ pub fn table_bytes(p: &[Sym]) -> Vec<u8> {
     for s in &syms { out.extend_from_slice(format!("{} {} {}\n", s.gcb, s.pict as u8, s.incb).as_bytes()); }
     out
 }
+
+/// The classes of the word boundaries, a class id its place here: the values of Word_Break, and after
+/// them the two that are a pictograph too, which a ZWJ before one asks.
+pub const WBS: [&str; 21] = ["Other", "CR", "LF", "Newline", "Extend", "ZWJ", "Format", "Regional_Indicator", "Katakana", "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter", "MidNum", "Numeric", "ExtendNumLet", "WSegSpace", "Other pictograph", "ALetter pictograph"];
+
+/// The class of every code point for the word boundaries.
+pub fn word_classes() -> Vec<u8> {
+    let mut class = vec![0u8; 0x110000];
+    ranges("ucd/WordBreakProperty.txt", |a, b, p| for c in a..=b { class[c as usize] = WBS.iter().position(|x| *x == p[0]).unwrap_or_else(|| panic!("{}", p[0])) as u8 });
+    ranges("ucd/emoji-data.txt", |a, b, p| if p[0] == "Extended_Pictographic" { for c in a..=b {
+        class[c as usize] = match WBS[class[c as usize] as usize] { "Other" => 19, "ALetter" => 20, x => panic!("a pictograph that is {x}") };
+    } });
+    class
+}
+
+/// The table of the word boundaries. Layout: 17408 row ids of two bytes, the low one first, a block of 64
+/// code points each, and then the rows, 64 class ids each.
+pub fn word_table_bytes(class: &[u8]) -> Vec<u8> {
+    let mut rows: Vec<&[u8]> = Vec::new();
+    let mut row_of: HashMap<&[u8], u16> = HashMap::new();
+    let mut out = Vec::new();
+    for r in class.chunks(64) {
+        let n = rows.len() as u16;
+        let id = *row_of.entry(r).or_insert_with(|| { rows.push(r); n });
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    for r in rows { out.extend_from_slice(r); }
+    out
+}

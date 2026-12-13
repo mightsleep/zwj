@@ -1,4 +1,4 @@
-//! Writes `src/tables.bin` and `src/filter.bin`, which the library is built with, from the files of the UCD
+//! Writes `src/tables.bin`, `src/words.bin` and `src/filter.bin`, which the library is built with, from the files of the UCD
 //! in `ucd/`.
 use zwj::classify::Tables;
 use zwj::ucd::{props, table_bytes};
@@ -7,6 +7,7 @@ fn main() {
     let out = table_bytes(&props());
     let t = Tables::from_bytes(&out);
     std::fs::write("src/tables.bin", &out).unwrap();
+    std::fs::write("src/words.bin", zwj::ucd::word_table_bytes(&zwj::ucd::word_classes())).unwrap();
     // The filter's tables are the kernel's, which is of x86_64: on another machine the file stays as it is.
     #[cfg(target_arch = "x86_64")]
     std::fs::write("src/filter.bin", zwj::kernel::Tables::from_classes(&t).filter_bytes()).unwrap();

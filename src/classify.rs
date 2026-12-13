@@ -8,6 +8,9 @@ pub struct Tables { pub block_row: Vec<u8>, pub rows: Vec<[u8; 64]>, pub bitmap:
 /// where the library runs.
 pub const BYTES: &[u8] = include_bytes!("tables.bin");
 
+/// The classes of the word boundaries, as the example `tables` wrote them: `ucd::word_table_bytes`.
+pub const WORDS: &[u8] = include_bytes!("words.bin");
+
 pub fn load() -> Tables { Tables::from_bytes(BYTES) }
 
 impl Tables {

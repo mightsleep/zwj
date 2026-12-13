@@ -6,6 +6,7 @@ ver=${1:-latest}
 dir=$(dirname "$0")/ucd
 mkdir -p "$dir"
 for f in auxiliary/GraphemeBreakProperty.txt auxiliary/GraphemeBreakTest.txt \
+  auxiliary/WordBreakProperty.txt auxiliary/WordBreakTest.txt \
   emoji/emoji-data.txt DerivedCoreProperties.txt EastAsianWidth.txt; do
   out=$dir/$(basename "$f")
   curl -sSL -m 60 -o "$out" "https://www.unicode.org/Public/$ver/ucd/$f"
