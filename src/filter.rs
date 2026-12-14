@@ -353,87 +353,41 @@ pub(crate) unsafe fn calm(text: &[u8], bounds: &mut [u64; crate::pieces::FEW / 6
     }
 }
 
-/// Cold Stage-2 table lookup on NEON (28 table registers via `vqtbl4q_u8`/`vqtbx4q_u8`): kept out of
-/// line so the hot 64-byte Stage-1 loop uses only two table registers and never spills.
+/// Cold Stage-2 table lookup on NEON (7 `vqtbl4q_u8`/`vqtbx4q_u8` over the 128-slot tables): kept
+/// out of line so the hot 64-byte Stage-1/ASCII loop uses only two table registers and never spills.
+/// `TOLD` (Arabic digits/comma) is checked only inside the cold `vminvq_u8(stopped) == 0` branch so
+/// calm Japanese/Korean/Russian/Chinese chunks pay nothing for it.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn stage2_table_neon(
-    v0: core::arch::aarch64::uint8x16_t,
-    v1: core::arch::aarch64::uint8x16_t,
-    v2: core::arch::aarch64::uint8x16_t,
-    calm_ar: core::arch::aarch64::uint8x16_t,
-) -> bool {
+unsafe fn stage2_table_neon(p: *const u8, v0: core::arch::aarch64::uint8x16_t) -> bool {
     use core::arch::aarch64::*;
     // SAFETY: NEON is of every aarch64 this is compiled for; `BYTES` is 448 bytes.
     unsafe {
         let b = |x: u8| vdupq_n_u8(x);
         let two = |at: usize| [vld1q_u8_x4(BYTES.as_ptr().add(at)), vld1q_u8_x4(BYTES.as_ptr().add(at + 64))];
         let (g, v, lo, len) = (vld1q_u8_x4(BYTES.as_ptr()), two(64), two(192), two(320));
+        let (v1, v2) = (vld1q_u8(p.add(1)), vld1q_u8(p.add(2)));
         let lead = vcltq_u8(v0, b(0xE0));
         let key = vqtbl4q_u8(g, vandq_u8(v0, b(63)));
         let slot = vandq_u8(vbslq_u8(lead, key, vaddq_u8(key, v1)), b(0x7F));
         let last = vbslq_u8(lead, v1, v2);
         let of = |t: &[uint8x16x4_t; 2]| vqtbx4q_u8(vqtbl4q_u8(t[0], slot), t[1], vsubq_u8(slot, b(64)));
-        let stopped = vorrq_u8(vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0)), calm_ar);
-        vminvq_u8(stopped) != 0
-    }
-}
-
-/// Stage 1.5 + cold Stage 2 of the NEON filter: clears provably calm Hangul (`EA`/`ED`), kana (`E3`),
-/// fullwidth (`EF`), and Arabic (`D8`/`D9`) leads before calling [`stage2_table_neon`].
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn stage2_neon(p: *const u8, v0: core::arch::aarch64::uint8x16_t, d: core::arch::aarch64::uint8x16_t) -> bool {
-    use core::arch::aarch64::*;
-    unsafe {
-        let b = |x: u8| vdupq_n_u8(x);
-        let (v1, v2) = (vld1q_u8(p.add(1)), vld1q_u8(p.add(2)));
-
-        let is_ea = vceqq_u8(v0, b(0xEA));
-        let is_ed = vceqq_u8(v0, b(0xED));
-        let is_e3 = vceqq_u8(v0, b(0xE3));
-        let is_ef = vceqq_u8(v0, b(0xEF));
-        let is_d8 = vceqq_u8(v0, b(0xD8));
-        let is_d9 = vceqq_u8(v0, b(0xD9));
-
-        let calm_ko = vorrq_u8(
-            vandq_u8(is_ea, vcgeq_u8(v1, b(0xB0))),
-            vandq_u8(is_ed, vcltq_u8(v1, b(0x9E))),
-        );
-        let e3_stop = vandq_u8(
-            is_e3,
-            vorrq_u8(
-                vandq_u8(vceqq_u8(v1, b(0x80)), vandq_u8(vcgeq_u8(v2, b(0xAA)), vcleq_u8(v2, b(0xAF)))),
-                vandq_u8(vceqq_u8(v1, b(0x82)), vandq_u8(vcgeq_u8(v2, b(0x99)), vcleq_u8(v2, b(0x9A)))),
-            ),
-        );
-        let calm_e3 = vbicq_u8(is_e3, e3_stop);
-        let ef_bad = vorrq_u8(vceqq_u8(v1, b(0xAC)), vorrq_u8(vceqq_u8(v1, b(0xB8)), vceqq_u8(v1, b(0xBE))));
-        let calm_ef = vbicq_u8(is_ef, ef_bad);
-        let d8_stop = vandq_u8(
-            is_d8,
-            vorrq_u8(vcltq_u8(v1, b(0x86)), vandq_u8(vcgeq_u8(v1, b(0x90)), vcleq_u8(v1, b(0x9A)))),
-        );
-        let d9_stop = vandq_u8(
-            is_d9,
-            vorrq_u8(vceqq_u8(v1, b(0xB0)), vandq_u8(vcgeq_u8(v1, b(0x8B)), vcleq_u8(v1, b(0x9F)))),
-        );
-        let known_stop = vorrq_u8(e3_stop, vorrq_u8(d8_stop, d9_stop));
-        if vmaxvq_u8(known_stop) != 0 {
-            return false;
-        }
-        let calm_ar = vorrq_u8(is_d8, is_d9);
-        let calm = vorrq_u8(vorrq_u8(calm_ko, calm_e3), vorrq_u8(calm_ef, calm_ar));
-        let rem = vbicq_u8(d, calm);
-        if vmaxvq_u8(rem) == 0 {
+        let stopped = vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0));
+        if vminvq_u8(stopped) != 0 {
             return true;
         }
-        stage2_table_neon(v0, v1, v2, calm_ar)
+        let mut idle = vdupq_n_u8(0);
+        for &(l, x, y) in &TOLD {
+            let in_x = vandq_u8(vcgeq_u8(v1, b(x[0])), vcleq_u8(v1, b(x[1])));
+            let in_y = vandq_u8(vcgeq_u8(v1, b(y[0])), vcleq_u8(v1, b(y[1])));
+            idle = vorrq_u8(idle, vbicq_u8(vceqq_u8(v0, b(l)), vorrq_u8(in_x, in_y)));
+        }
+        vminvq_u8(vorrq_u8(stopped, idle)) != 0
     }
 }
 
-/// Sixteen bytes with NEON: Stage 1 rejects non-calm leads with two `vqtbl1q_u8`, Stage 1.5/2 runs
-/// only when a dangerous lead is present.
+/// Sixteen bytes with NEON: Stage 1 rejects non-calm leads with two `vqtbl1q_u8`, calling
+/// [`stage2_table_neon`] only when a dangerous lead is present.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn check_neon(
@@ -447,7 +401,7 @@ unsafe fn check_neon(
         let v0 = vld1q_u8(p);
         let hi = vsubq_u8(vshrq_n_u8::<3>(v0), vdupq_n_u8(24));
         let d = vandq_u8(vqtbl1q_u8(danger_tbl, hi), vqtbl1q_u8(bit_tbl, vandq_u8(v0, vdupq_n_u8(7))));
-        if vmaxvq_u8(d) != 0 && !stage2_neon(p, v0, d) {
+        if vmaxvq_u8(d) != 0 && !stage2_table_neon(p, v0) {
             return None;
         }
         let before = vld1q_u8(p.sub(1));
@@ -457,9 +411,9 @@ unsafe fn check_neon(
     }
 }
 
-/// Pass consecutive blocks through the NEON filter starting at byte `start`: 64 bytes at a time via
-/// Stage-1 (`DANGER`) with a single `vmaxvq_u8` and `vpaddq_u8` 64-bit reduction, falling back per
-/// 16-byte chunk to Stage 1.5/2 only when needed.
+/// Pass consecutive blocks through the NEON filter starting at byte `start`: 64 bytes at a time via a
+/// pure-ASCII shortcut, then Stage-1 (`DANGER`), falling back per 16-byte chunk to the out-of-line
+/// 7-`tbl4` [`stage2_table_neon`], and packing all 64 start bits in one `vpaddq_u8` tree.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn run(bytes: &[u8], start: usize, bits: &mut [u64]) -> usize {
     use core::arch::aarch64::*;
@@ -475,6 +429,19 @@ pub(crate) unsafe fn run(bytes: &[u8], start: usize, bits: &mut [u64]) -> usize 
         while i + 66 <= bytes.len() {
             let p = bytes.as_ptr().add(i);
             let v = [vld1q_u8(p), vld1q_u8(p.add(16)), vld1q_u8(p.add(32)), vld1q_u8(p.add(48))];
+            let all_v = vorrq_u8(vorrq_u8(v[0], v[1]), vorrq_u8(v[2], v[3]));
+            let has_cr = vorrq_u8(
+                vorrq_u8(vceqq_u8(v[0], cr), vceqq_u8(v[1], cr)),
+                vorrq_u8(vceqq_u8(v[2], cr), vceqq_u8(v[3], cr)),
+            );
+            if vmaxvq_u8(vorrq_u8(all_v, has_cr)) < 0x80 {
+                let m = if *p.sub(1) == b'\r' && *p == b'\n' { !1u64 } else { !0u64 };
+                *bits.get_unchecked_mut(w) = acc | (m << bit);
+                w += 1;
+                acc = if bit > 0 { m >> (64 - bit) } else { 0 };
+                i += 64;
+                continue;
+            }
             let danger_of = |x: uint8x16_t| {
                 vandq_u8(vqtbl1q_u8(danger_tbl, vsubq_u8(vshrq_n_u8::<3>(x), c24)), vqtbl1q_u8(bit_tbl, vandq_u8(x, c7)))
             };
@@ -484,40 +451,40 @@ pub(crate) unsafe fn run(bytes: &[u8], start: usize, bits: &mut [u64]) -> usize 
                 let crlf = vandq_u8(vceqq_u8(prev, cr), vceqq_u8(x, lf));
                 vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(x), bf), crlf), weights)
             };
-            if vmaxvq_u8(all_d) == 0 {
-                let p0 = starts_w(v[0], vld1q_u8(p.sub(1)));
-                let p1 = starts_w(v[1], vld1q_u8(p.add(15)));
-                let p2 = starts_w(v[2], vld1q_u8(p.add(31)));
-                let p3 = starts_w(v[3], vld1q_u8(p.add(47)));
-                let lo = vpaddq_u8(p0, p1);
-                let hi = vpaddq_u8(p2, p3);
-                let sum = vpaddq_u8(lo, hi);
-                let m = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sum, sum)));
-                *bits.get_unchecked_mut(w) = acc | (m << bit);
-                w += 1;
-                acc = if bit > 0 { m >> (64 - bit) } else { 0 };
-                i += 64;
-                continue;
-            }
-            for k in 0..4usize {
-                if vmaxvq_u8(d[k]) != 0 && !stage2_neon(p.add(16 * k), v[k], d[k]) {
-                    *bits.get_unchecked_mut(w) = acc;
-                    return i;
+            if vmaxvq_u8(all_d) != 0 {
+                for k in 0..4usize {
+                    if vmaxvq_u8(d[k]) != 0 && !stage2_table_neon(p.add(16 * k), v[k]) {
+                        for j in 0..k {
+                            let s = starts_w(v[j], vld1q_u8(p.offset(16 * j as isize - 1)));
+                            let m = u64::from(vaddv_u8(vget_low_u8(s))) | (u64::from(vaddv_u8(vget_high_u8(s))) << 8);
+                            acc |= m << bit;
+                            if bit >= 48 {
+                                *bits.get_unchecked_mut(w) = acc;
+                                w += 1;
+                                acc = if bit > 48 { m >> (64 - bit) } else { 0 };
+                                bit -= 48;
+                            } else {
+                                bit += 16;
+                            }
+                            i += 16;
+                        }
+                        *bits.get_unchecked_mut(w) = acc;
+                        return i;
+                    }
                 }
-                let prev = vld1q_u8(p.offset(16 * k as isize - 1));
-                let s = starts_w(v[k], prev);
-                let m = u64::from(vaddv_u8(vget_low_u8(s))) | (u64::from(vaddv_u8(vget_high_u8(s))) << 8);
-                acc |= m << bit;
-                if bit >= 48 {
-                    *bits.get_unchecked_mut(w) = acc;
-                    w += 1;
-                    acc = if bit > 48 { m >> (64 - bit) } else { 0 };
-                    bit -= 48;
-                } else {
-                    bit += 16;
-                }
-                i += 16;
             }
+            let p0 = starts_w(v[0], vld1q_u8(p.sub(1)));
+            let p1 = starts_w(v[1], vld1q_u8(p.add(15)));
+            let p2 = starts_w(v[2], vld1q_u8(p.add(31)));
+            let p3 = starts_w(v[3], vld1q_u8(p.add(47)));
+            let lo = vpaddq_u8(p0, p1);
+            let hi = vpaddq_u8(p2, p3);
+            let sum = vpaddq_u8(lo, hi);
+            let m = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sum, sum)));
+            *bits.get_unchecked_mut(w) = acc | (m << bit);
+            w += 1;
+            acc = if bit > 0 { m >> (64 - bit) } else { 0 };
+            i += 64;
         }
         while i + STEP + 2 <= bytes.len() {
             let Some(starts) = check_neon(bytes.as_ptr().add(i), danger_tbl, bit_tbl, weights) else { break };

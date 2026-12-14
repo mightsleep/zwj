@@ -725,7 +725,7 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) -> u
         let v = if 64 * i + 66 <= bytes.len() {
             let load = |d: usize| I::U8x64::load(cpu, &bytes[64 * i + d..64 * i + d + 64]);
             let (v, v1, v2) = (load(0), load(1), load(2));
-            let mut classes = if I::U8x64::TABLE256 {
+            let mut classes = if I::U8x64::TABLE256 && cfg!(not(target_arch = "aarch64")) {
                 v.lut256(&INIT_256)
             } else {
                 let lead = v.cmp_ge(at(0xC0));
