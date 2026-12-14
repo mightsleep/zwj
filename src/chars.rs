@@ -16,8 +16,8 @@ use hakmem::isa::Isa;
 /// ```
 pub fn chars(text: &str) -> Chars<'_> {
     let mut bits = vec![0u64; text.len().div_ceil(64)];
-    hakmem::dispatch!(|cpu| starts::<_, false>(cpu, text.as_bytes(), &mut bits));
-    Pieces::from_bits(text, bits)
+    let len = hakmem::dispatch!(|cpu| starts::<_, false>(cpu, text.as_bytes(), &mut bits));
+    Pieces::from_bits_len(text, bits, len)
 }
 
 /// A text and where its code points start.
@@ -33,8 +33,8 @@ pub type Chars<'a> = Pieces<'a>;
 /// ```
 pub fn utf16(text: &str) -> Utf16<'_> {
     let mut bits = vec![0u64; text.len().div_ceil(64)];
-    hakmem::dispatch!(|cpu| starts::<_, true>(cpu, text.as_bytes(), &mut bits));
-    Utf16(Pieces::from_bits(text, bits))
+    let len = hakmem::dispatch!(|cpu| starts::<_, true>(cpu, text.as_bytes(), &mut bits));
+    Utf16(Pieces::from_bits_len(text, bits, len))
 }
 
 /// A text and where its units of UTF-16 are: [`utf16`].
@@ -79,19 +79,27 @@ impl core::fmt::Debug for Utf16<'_> {
 
 /// A bit at every byte that is no continuation; with `UNITS`, one more at the byte after a lead of four.
 #[inline(always)]
-fn starts<I: Isa, const UNITS: bool>(cpu: I, bytes: &[u8], bits: &mut [u64]) {
+fn starts<I: Isa, const UNITS: bool>(cpu: I, bytes: &[u8], bits: &mut [u64]) -> usize {
     let (top, cont, four) = (I::U8x64::splat(cpu, 0xC0), I::U8x64::splat(cpu, 0x80), I::U8x64::splat(cpu, 0xF0));
-    let mut owed = 0u64;
+    let (mut owed, mut total) = (0u64, 0usize);
     for (chunk, out) in bytes.chunks(64).zip(bits.iter_mut()) {
         let mut last = [0u8; 64];
         let v = I::U8x64::load(cpu, if chunk.len() == 64 { chunk } else { last[..chunk.len()].copy_from_slice(chunk); &last });
-        *out = !v.and(top).cmp_eq(cont).to_bitmask();
+        let mut w = !v.and(top).cmp_eq(cont).to_bitmask();
         if UNITS {
             let f = v.cmp_ge(four).to_bitmask();
-            *out |= f << 1 | owed;
+            w |= f << 1 | owed;
             owed = f >> 63;
         }
+        *out = w;
+        total += w.count_ones() as usize;
     }
     // The padding of the last chunk is no continuation.
-    if bytes.len() % 64 != 0 { *bits.last_mut().unwrap() &= (1u64 << (bytes.len() % 64)) - 1; }
+    if bytes.len() % 64 != 0 {
+        let last = bits.last_mut().unwrap();
+        let masked = *last & ((1u64 << (bytes.len() % 64)) - 1);
+        total -= (*last ^ masked).count_ones() as usize;
+        *last = masked;
+    }
+    total
 }

@@ -560,7 +560,12 @@ impl Segmenter {
     /// The clusters of a text. The pass reads the text where it lies, but
     /// for its two ends, which it reads from a copy with room around them.
     pub fn clusters<'a>(&self, text: &'a str) -> Clusters<'a> {
-        if text.len() <= self.short { Pieces::few(text, self.few(text)) } else { Pieces::from_bits(text, self.bits(text)) }
+        if text.len() <= self.short {
+            Pieces::few(text, self.few(text))
+        } else {
+            let (bits, len) = self.bits(text);
+            Pieces::from_bits_len(text, bits, len)
+        }
     }
 
     /// The bitmap of a short text, with nothing asked of the allocator and no lock taken: most texts a
@@ -666,7 +671,7 @@ impl Segmenter {
         if bytes.len() <= self.short {
             return self.few(text)[..bytes.len().div_ceil(64)].iter().map(|w| w.count_ones() as usize).sum();
         }
-        self.bits(text).count_ones()
+        self.bits(text).1
     }
 
     fn class(&self, c: char) -> usize {
@@ -675,23 +680,23 @@ impl Segmenter {
 
     /// The pass over a text in `buf`, as `direct_on` wants it.
     #[cfg(target_arch = "x86_64")]
-    fn pass(&self, text: &str, buf: &[u8], b: &mut Bufs) {
+    fn pass(&self, text: &str, buf: &[u8], b: &mut Bufs) -> usize {
         assert!(self.wide);
         // SAFETY: `with` saw the features the passes are compiled for, which is what `wide` says.
-        unsafe { direct_on(&self.k, text, buf, b) };
+        unsafe { direct_on(&self.k, text, buf, b) }
     }
 
-    /// A bit at every byte of `text` where a cluster starts, from a copy of it.
+    /// A bit at every byte of `text` where a cluster starts, from a copy of it, and how many there are.
     #[cfg(target_arch = "x86_64")]
-    fn copied(&self, text: &str, b: &mut Bufs) -> Vec<u64> {
+    fn copied(&self, text: &str, b: &mut Bufs) -> (Vec<u64>, usize) {
         b.copy(text);
         let buf = core::mem::take(&mut b.buf);
-        self.pass(text, &buf, b);
+        let count = self.pass(text, &buf, b);
         b.buf = buf;
-        core::mem::take(&mut b.bounds)
+        (core::mem::take(&mut b.bounds), count)
     }
 
-    /// A bit at every byte of `text` where a cluster starts.
+    /// A bit at every byte of `text` where a cluster starts, and how many there are.
     ///
     /// The pass reads a few bytes before its text and many after. So the
     /// middle of the text is passed where it lies, from a code point the
@@ -699,16 +704,18 @@ impl Segmenter {
     /// around for the bytes the pass reads past it; and the two ends, a
     /// few hundred bytes, from copies. Each pass is right after its first
     /// code point, and the three overlap by one.
-    fn bits(&self, text: &str) -> Vec<u64> {
+    fn bits(&self, text: &str) -> (Vec<u64>, usize) {
         #[cfg(target_arch = "x86_64")]
         if self.wide {
             return self.work(|b| self.bits_in(text, b));
         }
-        self.walked(text)
+        let bits = self.walked(text);
+        let count = bits.count_ones();
+        (bits, count)
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn bits_in(&self, text: &str, b: &mut Bufs) -> Vec<u64> {
+    fn bits_in(&self, text: &str, b: &mut Bufs) -> (Vec<u64>, usize) {
         let (bytes, len) = (text.as_bytes(), text.len());
         if len < self.copy_below {
             return self.copied(text, b);
@@ -723,27 +730,40 @@ impl Segmenter {
             return self.copied(text, b);
         }
         let until = t + over.len_utf8();
-        b.fit(until - e);
-        self.pass(&text[e..until], &bytes[e - BEFORE..until + AFTER], b);
-        // The bitmap of the middle is the bitmap of the text, `e` bits down.
+        let mid_len = until - e;
+        let mid_chunks = mid_len.div_ceil(64);
+        b.fit(mid_len);
+        // SAFETY: `with` saw the features the kernel is compiled for, and `bytes[e - BEFORE..until + AFTER]`
+        // has `BEFORE` bytes before and `AFTER` after `text[e..until]`.
+        unsafe { crate::kernel::kernel(&self.k, &bytes[e - BEFORE..until + AFTER], BEFORE, mid_chunks, &mut b.bounds) };
+        if mid_len % 64 != 0 { b.bounds[mid_chunks - 1] &= (1u64 << (mid_len % 64)) - 1; }
+        // The bitmap of the middle is the bitmap of the text, `e` bits down. Count bits in the same pass.
         let mut bits = core::mem::take(&mut b.bounds);
         bits.resize(len.div_ceil(64), 0);
+        let mut count = 0usize;
         for w in (1..bits.len()).rev() {
-            bits[w] = bits[w] << e | bits[w - 1] >> (64 - e);
+            let v = bits[w] << e | bits[w - 1] >> (64 - e);
+            bits[w] = v;
+            count += v.count_ones() as usize;
         }
         // Up to the code point the middle starts at, the start says.
         let keep = !0u64 >> (63 - e);
-        bits[0] = bits[0] << e & !keep | self.copied(&text[..e + first.len_utf8()], b)[0] & keep;
+        bits[0] = bits[0] << e & !keep | self.copied(&text[..e + first.len_utf8()], b).0[0] & keep;
+        count += bits[0].count_ones() as usize;
         // After the one the end starts at, the end says; the middle said the same up to its own end.
-        for (w, &x) in self.copied(&text[t..], b).iter().enumerate() {
+        for (w, &x) in self.copied(&text[t..], b).0.iter().enumerate() {
             let mut x = if w == 0 { x & !1 } else { x };
             while x != 0 {
                 let i = t + 64 * w + x.trailing_zeros() as usize;
-                bits[i / 64] |= 1 << (i % 64);
+                let mask = 1u64 << (i % 64);
+                if bits[i / 64] & mask == 0 {
+                    bits[i / 64] |= mask;
+                    count += 1;
+                }
                 x &= x - 1;
             }
         }
-        bits
+        (bits, count)
     }
 
     /// The start of the last code point before byte `at` whose class
@@ -771,7 +791,7 @@ impl Segmenter {
         let mut more = 64;
         loop {
             let to = text.ceil_char_boundary((range.end + more).min(text.len()));
-            let bits = self.bits(&text[from..to]);
+            let (bits, _) = self.bits(&text[from..to]);
             let bit = |i: usize| bits[(i - from) / 64] >> ((i - from) % 64) & 1 == 1;
             // The last start at or before the range's, after `from` or at 0.
             let start = (from + 1..=range.start.min(to - 1).max(from)).rev().find(|&i| bit(i)).or((from == 0 || to == from).then_some(from));

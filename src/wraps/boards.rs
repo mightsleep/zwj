@@ -33,16 +33,16 @@ pub(super) fn level() -> Option<Level> {
     }
 }
 
-/// A bit at every byte a line may break before. `bits` is of zeros.
-pub(super) fn fill(level: Level, s: &[u8], bits: &mut [u64]) {
+/// A bit at every byte a line may break before. `bits` is of zeros. Returns the number of pieces.
+pub(super) fn fill(level: Level, s: &[u8], bits: &mut [u64]) -> usize {
     // A closure this long is left a call, with none of the features of the level: a kernel as a type.
     struct Breaks<'a>(&'a [u8], &'a mut [u64]);
     impl Kernel for Breaks<'_> {
-        type Output = ();
+        type Output = usize;
         #[inline(always)]
-        fn run<I: Isa>(self, cpu: I) { breaks(cpu, self.0, self.1) }
+        fn run<I: Isa>(self, cpu: I) -> usize { breaks(cpu, self.0, self.1) }
     }
-    level.call(Breaks(s, bits));
+    level.call(Breaks(s, bits))
 }
 
 /// A row kept: the lead its code points have and, of three bytes, the byte after it; and its 64 kinds.
@@ -147,7 +147,7 @@ fn boards<V: Lanes<Bitmask = u64>>(cpu: V::Isa, s: &[u8], base: usize, k: &mut K
 fn ray(from: u64, through: u64) -> u64 { (from.wrapping_add(through) ^ through) & through }
 
 #[inline(always)]
-fn breaks<I: Isa>(cpu: I, s: &[u8], bits: &mut [u64]) where I::U8x64: Lanes<Bitmask = u64, Isa = I> {
+fn breaks<I: Isa>(cpu: I, s: &[u8], bits: &mut [u64]) -> usize where I::U8x64: Lanes<Bitmask = u64, Isa = I> {
     let mut kept = Kept::<I::U8x64>::new(cpu);
     let n = s.len();
     let bits_of = |x: u8| -> [u64; 8] { core::array::from_fn(|j| (x >> j & 1) as u64) };
@@ -174,8 +174,7 @@ fn breaks<I: Isa>(cpu: I, s: &[u8], bits: &mut [u64]) where I::U8x64: Lanes<Bitm
     let mut state = Some((T.start as usize, T.start as usize, usize::MAX));
     let (mut kc, mut vc, mut cc) = ([0u64; 6], [0u64; 8], [0u64; 8]);
     let mut last_c = [0u64; 8];
-    let mut p = 0;
-    let mut base = 0;
+    let (mut p, mut base, mut total) = (0, 0, 0usize);
     while base < n {
         let mut done = false;
         if base + 66 <= n && p < base + 64 {
@@ -246,7 +245,9 @@ fn breaks<I: Isa>(cpu: I, s: &[u8], bits: &mut [u64]) where I::U8x64: Lanes<Bitm
                         let e = T.trans(after(cluster(q).1, class), kk as usize);
                         if ask_after(s, base + j + len, e >> 10, kk as usize) { brk |= 1 << j } else { brk &= !(1 << j) }
                     }
-                    bits[base >> 6] |= brk & !forbid;
+                    let added = brk & !forbid;
+                    bits[base >> 6] |= added;
+                    total += added.count_ones() as usize;
                     zc = zw_out;
                     kc = core::array::from_fn(|j| k[j] >> 63);
                     vc = core::array::from_fn(|j| v[j] >> 63);
@@ -275,7 +276,7 @@ fn breaks<I: Isa>(cpu: I, s: &[u8], bits: &mut [u64]) where I::U8x64: Lanes<Bitm
                 let e = T.trans(st, k as usize);
                 let mut yes = e >> 8 & 1;
                 if e & 0x200 != 0 { yes = ask_after(s, p + len, e >> 10, k as usize) as usize; }
-                if !said { bits[p >> 6] |= (yes as u64) << (p & 63); }
+                if !said { bits[p >> 6] |= (yes as u64) << (p & 63); total += yes; }
                 said = false;
                 // A mark that holds on leaves the kind and the state before as they were.
                 let k = k as usize;
@@ -287,6 +288,7 @@ fn breaks<I: Isa>(cpu: I, s: &[u8], bits: &mut [u64]) where I::U8x64: Lanes<Bitm
         }
         base += 64;
     }
-    if let Some(first) = bits.first_mut() { *first |= 1; }
+    if let Some(first) = bits.first_mut() && *first & 1 == 0 { *first |= 1; total += 1; }
+    total
 }
 

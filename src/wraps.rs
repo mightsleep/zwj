@@ -53,40 +53,40 @@ pub fn wraps(text: &str) -> Wraps<'_> {
         return Wraps { pieces: Pieces::few(text, bits) };
     }
     let mut bits = vec![0u64; n];
-    fill(text, &mut bits);
-    Wraps { pieces: Pieces::from_bits(text, bits) }
+    let len = fill(text, &mut bits);
+    Wraps { pieces: Pieces::from_bits_len(text, bits, len) }
 }
 
 /// [`wraps`] the way every machine can go, for the tests of a machine that has a shorter one.
 #[doc(hidden)]
 pub fn wraps_portable(text: &str) -> Wraps<'_> {
     let mut bits = vec![0u64; text.len().div_ceil(64)];
-    if text.len() >= multi::WORTH {
+    let len = if text.len() >= multi::WORTH {
         multi::fill(text.as_bytes(), &mut bits);
+        hakmem::Words::count_ones(bits.as_slice())
     } else {
-        walk(text.as_bytes(), &mut bits);
-    }
-    Wraps { pieces: Pieces::from_bits(text, bits) }
+        walk(text.as_bytes(), &mut bits)
+    };
+    Wraps { pieces: Pieces::from_bits_len(text, bits, len) }
 }
 
-/// The bitmap of a text, by the shortest way the machine has. `bits` is of zeros.
-fn fill(text: &str, bits: &mut [u64]) {
+/// The bitmap of a text, by the shortest way the machine has. `bits` is of zeros. Returns the number of pieces.
+fn fill(text: &str, bits: &mut [u64]) -> usize {
     #[cfg(target_arch = "x86_64")]
     if text.len() >= wide::WORTH && wide::fits() {
         // SAFETY: the machine has what the kernel is written for.
-        unsafe { wide::breaks(text.as_bytes(), bits) };
-        if let Some(first) = bits.first_mut() { *first |= 1; }
-        return;
+        let mut len = unsafe { wide::breaks(text.as_bytes(), bits) };
+        if let Some(first) = bits.first_mut() && *first & 1 == 0 { *first |= 1; len += 1; }
+        return len;
     }
     if text.len() >= boards::WORTH && let Some(level) = boards::level() {
-        boards::fill(level, text.as_bytes(), bits);
-        return;
+        return boards::fill(level, text.as_bytes(), bits);
     }
     if text.len() >= multi::WORTH {
         multi::fill(text.as_bytes(), bits);
-        return;
+        return hakmem::Words::count_ones(bits);
     }
-    walk(text.as_bytes(), bits);
+    walk(text.as_bytes(), bits)
 }
 
 /// [`wraps`] by the kernel over byte lanes at a level, for the tests: a machine with AVX-512 does not go
@@ -94,8 +94,8 @@ fn fill(text: &str, bits: &mut [u64]) {
 #[doc(hidden)]
 pub fn wraps_lanes(level: hakmem::isa::Level, text: &str) -> Wraps<'_> {
     let mut bits = vec![0u64; text.len().div_ceil(64)];
-    boards::fill(level, text.as_bytes(), &mut bits);
-    Wraps { pieces: Pieces::from_bits(text, bits) }
+    let len = boards::fill(level, text.as_bytes(), &mut bits);
+    Wraps { pieces: Pieces::from_bits_len(text, bits, len) }
 }
 
 /// A text and where a line may wrap in it: the pieces between the places, all of the text. It is read
@@ -275,19 +275,21 @@ fn ask_after(s: &[u8], mut i: usize, which: usize, before: usize) -> bool {
 }
 
 /// The bitmap by the table, a code point a step: the way every machine can go.
-fn walk(s: &[u8], bits: &mut [u64]) {
-    let (mut i, mut state) = (0, T.start as usize);
+fn walk(s: &[u8], bits: &mut [u64]) -> usize {
+    let (mut i, mut state, mut total) = (0, T.start as usize, 0usize);
     while i < s.len() {
         let (k, len) = kind_at(s, i);
         let e = T.trans(state, k as usize);
         let mut yes = e >> 8 & 1;
         if e & 0x200 != 0 { yes = ask_after(s, i + len, e >> 10, k as usize) as usize; }
         bits[i >> 6] |= (yes as u64) << (i & 63);
+        total += yes;
         state = e & 0xFF;
         i += len;
     }
     // The text starts a piece.
-    if let Some(first) = bits.first_mut() { *first |= 1; }
+    if let Some(first) = bits.first_mut() && *first & 1 == 0 { *first |= 1; total += 1; }
+    total
 }
 
 /// The same 64 bytes at a step, over AVX-512 with VBMI2.
@@ -325,7 +327,7 @@ mod wide {
     /// The machine has what `fits` asks.
     #[allow(unsafe_op_in_unsafe_fn)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi1,bmi2,popcnt,lzcnt")]
-    pub(super) unsafe fn breaks(s: &[u8], bits: &mut [u64]) {
+    pub(super) unsafe fn breaks(s: &[u8], bits: &mut [u64]) -> usize {
         const BLOCK: usize = 32;
         const PAD: usize = 64;
             let load = |t: &[u8]| _mm512_loadu_si512(t.as_ptr() as *const _);
@@ -348,7 +350,7 @@ mod wide {
             // Of the last thing left: whether a number is on after it, whether it carried one on, whether it is
             // one whose state the link after it looks at; and whether the chunk before went one by one.
             let (mut on, mut carrying, mut deep_before, mut forced) = (0u64, 0u64, 0u64, true);
-            let mut p = 0;
+            let (mut p, mut total) = (0, 0usize);
             let chunks = s.len().div_ceil(64);
             let mut first = 0;
             while first < chunks {
@@ -513,6 +515,7 @@ mod wide {
                             let mut yes = e >> 8 & 1;
                             if e & 0x200 != 0 { yes = ask_after(s, p + len, e >> 10, k as usize) as usize; }
                             bits[p >> 6] |= (yes as u64) << (p & 63);
+                            total += yes;
                             state = e as u8;
                             p += len;
                         }
@@ -552,13 +555,16 @@ mod wide {
                         let len = match s[q] { ..0x80 => 1, ..0xE0 => 2, ..0xF0 => 3, _ => 4 };
                         if ask_after(s, q + len, e >> 10, kind) { yes |= 1 << j } else { yes &= !(1 << j) }
                     }
-                    bits[first + c] = _pdep_u64(yes, items);
+                    let b = _pdep_u64(yes, items);
+                    bits[first + c] = b;
+                    total += b.count_ones() as usize;
                 }
                 // The last of the row is what the next block's first has before it.
                 ks[PAD - 1] = ks[end - 1];
                 sts[PAD - 1] = sts[end - 1];
                 first += many_chunks;
             }
+            total
     }
 }
 

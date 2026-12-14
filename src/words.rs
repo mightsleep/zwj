@@ -51,8 +51,8 @@ pub fn words(text: &str) -> Words<'_> {
         return Words { pieces: Pieces::few(text, bits), like: Like::Few(like) };
     }
     let (mut bits, mut like) = (vec![0u64; n], vec![0u64; n]);
-    fill(text, &mut bits, &mut like);
-    Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
+    let len = fill(text, &mut bits, &mut like);
+    Words { pieces: Pieces::from_bits_len(text, bits, len), like: Like::Many(like) }
 }
 
 /// The words of the bytes `range` of `text`, and the byte where the first of them starts: the pieces
@@ -86,32 +86,31 @@ pub fn words_in(text: &str, range: Range<usize>) -> (usize, Words<'_>) {
     (start, words(&text[start..end]))
 }
 
-/// The bitmaps of a text, by the shortest way the machine has.
-fn fill(text: &str, bits: &mut [u64], like: &mut [u64]) {
+/// The bitmaps of a text, by the shortest way the machine has. Returns the number of pieces.
+fn fill(text: &str, bits: &mut [u64], like: &mut [u64]) -> usize {
     #[cfg(target_arch = "x86_64")]
     if wide::fits() {
         // SAFETY: the machine has what the kernel is written for.
-        unsafe { wide::starts(text.as_bytes(), bits, like) };
-        return;
+        return unsafe { wide::starts(text.as_bytes(), bits, like) };
     }
-    fill_portable(text, bits, like);
+    fill_portable(text, bits, like)
 }
 
 /// The bitmaps over the byte lanes of `hakmem`: a kernel as a type so the body is inlined with the
 /// features of the level, not left a call outside them.
-fn fill_portable(text: &str, bits: &mut [u64], like: &mut [u64]) {
-    fill_lanes(hakmem::isa::detect(), text, bits, like);
+fn fill_portable(text: &str, bits: &mut [u64], like: &mut [u64]) -> usize {
+    fill_lanes(hakmem::isa::detect(), text, bits, like)
 }
 
 /// The same at a level the caller names.
-fn fill_lanes(level: hakmem::isa::Level, text: &str, bits: &mut [u64], like: &mut [u64]) {
+fn fill_lanes(level: hakmem::isa::Level, text: &str, bits: &mut [u64], like: &mut [u64]) -> usize {
     struct Starts<'a>(&'a [u8], &'a mut [u64], &'a mut [u64]);
     impl Kernel for Starts<'_> {
-        type Output = ();
+        type Output = usize;
         #[inline(always)]
-        fn run<I: Isa>(self, cpu: I) { starts(cpu, self.0, self.1, self.2) }
+        fn run<I: Isa>(self, cpu: I) -> usize { starts(cpu, self.0, self.1, self.2) }
     }
-    level.call(Starts(text.as_bytes(), bits, like));
+    level.call(Starts(text.as_bytes(), bits, like))
 }
 
 /// The room the words of a text were in, for the words of the next: [`words`] asks the allocator for two
@@ -150,8 +149,8 @@ impl Room {
         // The kernel writes every word of both; nothing of the text before is read.
         bits.resize(n, 0);
         like.resize(n, 0);
-        fill(text, &mut bits, &mut like);
-        Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
+        let len = fill(text, &mut bits, &mut like);
+        Words { pieces: Pieces::from_bits_len(text, bits, len), like: Like::Many(like) }
     }
 }
 
@@ -159,8 +158,8 @@ impl Room {
 #[doc(hidden)]
 pub fn words_portable(text: &str) -> Words<'_> {
     let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
-    fill_portable(text, &mut bits, &mut like);
-    Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
+    let len = fill_portable(text, &mut bits, &mut like);
+    Words { pieces: Pieces::from_bits_len(text, bits, len), like: Like::Many(like) }
 }
 
 /// [`words`] by the kernel over byte lanes at a level, for the tests and the benchmarks: a machine goes by
@@ -168,8 +167,8 @@ pub fn words_portable(text: &str) -> Words<'_> {
 #[doc(hidden)]
 pub fn words_lanes(level: hakmem::isa::Level, text: &str) -> Words<'_> {
     let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
-    fill_lanes(level, text, &mut bits, &mut like);
-    Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
+    let len = fill_lanes(level, text, &mut bits, &mut like);
+    Words { pieces: Pieces::from_bits_len(text, bits, len), like: Like::Many(like) }
 }
 
 /// A text and where its words start: the pieces between the word boundaries, all of them, the spaces and
@@ -684,10 +683,10 @@ fn after(x: u64, pass: u64, k: &mut Run) -> u64 {
 struct Kept { nl: Run, tied: [u64; 4], letter: Run, hebrew: Run, digit: Run, katakana: Run, joiner: Run, in_word: Run, in_number: Run, in_hebrew: Run, flag: bool }
 
 #[inline(always)]
-fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
+fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) -> usize {
     let mut k = Kept::default();
     // The text starts a line.
-    let mut first = 1u64;
+    let (mut first, mut total) = (1u64, 0usize);
     let at = |c: u8| I::U8x64::splat(cpu, c);
     let (low, high) = (I::U8x64::load(cpu, &ASCII_BITS[..64]), I::U8x64::load(cpu, &ASCII_BITS[64..]));
     // No byte of a text is 0xFF: a row that no code point has.
@@ -810,9 +809,11 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
         let back = |now: u64, was: u64, by: u32| now << by | was >> (64 - by);
         let wide_space = back(wseg, wseg_, 3) & back(later, later_, 2) & back(later, later_, 1);
         let tied = back(cr, cr_, 1) & lf | back(zwj, zwj_, 3) & pict | (back(wseg, wseg_, 1) | wide_space) & wseg;
-        bits[i] = !pass & !tied & (line | nl | !glued);
+        let mask = !pass & !tied & (line | nl | !glued);
+        bits[i] = mask;
+        total += mask.count_ones() as usize;
         // A piece is a word by what it starts with.
-        like[i] = bits[i] & (plain | katakana | joiner | other_letter);
+        like[i] = mask & (plain | katakana | joiner | other_letter);
         // The boundary before the sign between two of a kind: the sign is the last before here that counts.
         let mut b = between;
         while b != 0 {
@@ -822,10 +823,15 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
                 while bytes[q] & 0xC0 == 0x80 { q -= 1; }
                 if !matches!(class_at(bytes, q), EXTEND | ZWJ | FORMAT) { break; }
             }
-            bits[q / 64] &= !(1 << (q % 64));
+            let bit = 1u64 << (q % 64);
+            if bits[q / 64] & bit != 0 {
+                bits[q / 64] &= !bit;
+                total -= 1;
+            }
             b &= b - 1;
         }
     }
+    total
 }
 
 /// The same over AVX-512 with GFNI: the classes of a chunk are turned into masks eight at a time, each
@@ -891,7 +897,7 @@ mod wide {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni,bmi1,bmi2,popcnt,lzcnt")]
-    pub(super) fn starts(bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
+    pub(super) fn starts(bytes: &[u8], bits: &mut [u64], like: &mut [u64]) -> usize {
         // SAFETY: every load below is of 64 bytes that are there.
         let load = |a: &[u8]| { assert!(a.len() >= 64); unsafe { _mm512_loadu_si512(a.as_ptr().cast()) } };
         let at = |c: u8| _mm512_set1_epi8(c as i8);
@@ -908,7 +914,7 @@ mod wide {
 
         let mut kinds = Kinds::new(&KINDS);
         let (mut k1, mut k2, mut was) = (_mm512_setzero_si512(), _mm256_setzero_si256(), _mm512_setzero_si512());
-        let (mut knl, mut first, mut flag) = (Run::default(), 1u64, false);
+        let (mut knl, mut first, mut flag, mut total) = (Run::default(), 1u64, false, 0usize);
         for i in 0..bits.len() {
             let mut chunk = kinds.chunk(bytes, i);
             let (c, mut left) = (chunk.kinds, chunk.left);
@@ -983,12 +989,14 @@ mod wide {
             }
             let free = !(line | nl);
             let none = _mm512_reduce_or_epi64(_mm512_or_si512(_mm512_maskz_and_epi64(!SIGNS, r, _mm512_set1_epi64(free as i64)), tied)) as u64;
-            bits[i] = !(pass | none | (between | pairs) & free);
+            let mask = !(pass | none | (between | pairs) & free);
+            bits[i] = mask;
+            total += mask.count_ones() as usize;
             // A piece is a word by what it starts with.
             let mut ws = [0u64; 8];
             // SAFETY: eight words to eight words.
             unsafe { _mm512_storeu_si512(ws.as_mut_ptr().cast(), w) };
-            like[i] = bits[i] & ws[7];
+            like[i] = mask & ws[7];
             // The boundary before the sign between two of a kind: the sign is the last before here that counts.
             if between != 0 {
                 let mut m = between;
@@ -999,11 +1007,16 @@ mod wide {
                         while bytes[q] & 0xC0 == 0x80 { q -= 1; }
                         if !matches!(class_at(bytes, q), EXTEND | ZWJ | FORMAT) { break; }
                     }
-                    bits[q / 64] &= !(1 << (q % 64));
+                    let bit = 1u64 << (q % 64);
+                    if bits[q / 64] & bit != 0 {
+                        bits[q / 64] &= !bit;
+                        total -= 1;
+                    }
                     m &= m - 1;
                 }
             }
         }
+        total
     }
 }
 

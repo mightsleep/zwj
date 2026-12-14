@@ -59,8 +59,14 @@ impl<'a> Pieces<'a> {
     /// From a bitmap over the bytes of `text`: a bit at byte 0, at every
     /// other byte where a piece starts, and none past the end.
     pub fn from_bits(text: &'a str, bits: Vec<u64>) -> Pieces<'a> {
-        debug_assert!(bits.len() == text.len().div_ceil(64) && bits.first().is_none_or(|w| w & 1 == 1));
         let len = bits.count_ones();
+        Pieces::from_bits_len(text, bits, len)
+    }
+
+    /// From a bitmap whose set bits were counted while it was written.
+    pub(crate) fn from_bits_len(text: &'a str, bits: Vec<u64>, len: usize) -> Pieces<'a> {
+        debug_assert!(bits.len() == text.len().div_ceil(64) && bits.first().is_none_or(|w| w & 1 == 1));
+        debug_assert_eq!(len, bits.count_ones());
         Pieces { text, bits: Bits::Many(bits), len, dir: OnceLock::new() }
     }
 
@@ -307,6 +313,57 @@ pub struct Iter<'p, 'a> {
     back: (usize, u64),
 }
 
+impl<'a> Iter<'_, 'a> {
+    #[inline]
+    fn fold_indices<B, F>(self, mut init: B, mut f: F) -> B
+    where
+        F: FnMut(B, usize, &'a str) -> B,
+    {
+        if self.left == 0 { return init; }
+        let (text, bits) = (self.pieces.text, self.pieces.bits());
+        let (mut from, mut rem) = (self.from, self.left - 1);
+        let (mut w, mut x) = self.front;
+        while rem != 0 {
+            if x == 0 {
+                w += 1;
+                x = bits[w];
+                continue;
+            }
+            let base = 64 * w;
+            if x == !0 && rem >= 64 {
+                rem -= 64;
+                init = f(init, from, &text[from..base]);
+                for k in 0..63usize {
+                    let at = base + k;
+                    init = f(init, at, &text[at..at + 1]);
+                }
+                from = base + 63;
+            } else {
+                let n = x.count_ones() as usize;
+                if n <= rem {
+                    rem -= n;
+                    while x != 0 {
+                        let next = base + x.trailing_zeros() as usize;
+                        x &= x - 1;
+                        init = f(init, from, &text[from..next]);
+                        from = next;
+                    }
+                } else {
+                    while rem != 0 {
+                        let next = base + x.trailing_zeros() as usize;
+                        x &= x - 1;
+                        init = f(init, from, &text[from..next]);
+                        from = next;
+                        rem -= 1;
+                    }
+                }
+            }
+            x = 0;
+        }
+        f(init, from, &text[from..self.to])
+    }
+}
+
 impl<'a> Iterator for Iter<'_, 'a> {
     type Item = &'a str;
 
@@ -323,6 +380,14 @@ impl<'a> Iterator for Iter<'_, 'a> {
             64 * w + x.trailing_zeros() as usize
         };
         Some(&self.pieces.text[from..self.from])
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, &'a str) -> B,
+    {
+        self.fold_indices(init, |acc, _, piece| f(acc, piece))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -379,6 +444,14 @@ impl<'a> Iterator for Indices<'_, 'a> {
         self.0.next().map(|piece| (at, piece))
     }
 
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, (usize, &'a str)) -> B,
+    {
+        self.0.fold_indices(init, |acc, at, piece| f(acc, (at, piece)))
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.0.size_hint()
     }
@@ -417,3 +490,56 @@ impl core::ops::Index<usize> for Pieces<'_> {
 
 impl ExactSizeIterator for Iter<'_, '_> {}
 impl core::iter::FusedIterator for Iter<'_, '_> {}
+
+#[cfg(test)]
+mod tests {
+    use super::Pieces;
+
+    fn check(p: &Pieces<'_>) {
+        let all: Vec<&str> = {
+            let mut it = p.iter();
+            let mut v = Vec::new();
+            while let Some(s) = it.next() { v.push(s); }
+            v
+        };
+        let all_idx: Vec<(usize, &str)> = {
+            let mut it = p.indices();
+            let mut v = Vec::new();
+            while let Some(pair) = it.next() { v.push(pair); }
+            v
+        };
+
+        // Check `fold` from multiple front and back trim points, including 0 and 1 remaining.
+        let n = all.len();
+        let trims = [0usize, 1, 2, 63, 64, 65, n.saturating_sub(1), n];
+        for &front in &trims {
+            for &back in &trims {
+                if front + back > n { continue; }
+                let mut it = p.iter();
+                for _ in 0..front { it.next(); }
+                for _ in 0..back { it.next_back(); }
+                let got: Vec<&str> = it.fold(Vec::new(), |mut v, s| { v.push(s); v });
+                assert_eq!(got, &all[front..n - back], "iter fold front={front} back={back}");
+
+                let mut iit = p.indices();
+                for _ in 0..front { iit.next(); }
+                for _ in 0..back { iit.next_back(); }
+                let got_idx: Vec<(usize, &str)> = iit.fold(Vec::new(), |mut v, pair| { v.push(pair); v });
+                assert_eq!(got_idx, &all_idx[front..n - back], "indices fold front={front} back={back}");
+            }
+        }
+    }
+
+    #[test]
+    fn fold_matches_next_from_any_front_and_back_position() {
+        let ascii = "a".repeat(260);
+        let sparse = format!("{}\n{}\n{}", "x".repeat(140), "y".repeat(140), "z".repeat(140));
+        let mixed = format!("{} e\u{301}🇨🇿 {}", "hello world ".repeat(20), "a".repeat(130));
+        check(&crate::clusters(""));
+        check(&crate::clusters("a"));
+        check(&crate::clusters(&ascii));
+        check(&crate::lines(&sparse));
+        check(&crate::words(&mixed));
+        check(&crate::wraps(&mixed));
+    }
+}
