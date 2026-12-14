@@ -29,7 +29,7 @@ use crate::classify::WORDS;
 use crate::pieces::{FEW, Pieces};
 use core::ops::Range;
 use hakmem::Lanes;
-use hakmem::isa::Isa;
+use hakmem::isa::{Isa, Kernel};
 
 /// The words of a text by the default rules of UAX #29: letters and digits with what joins them, and every
 /// space, sign and line end a piece of its own, so that the pieces are all of the text.
@@ -94,7 +94,19 @@ fn fill(text: &str, bits: &mut [u64], like: &mut [u64]) {
         unsafe { wide::starts(text.as_bytes(), bits, like) };
         return;
     }
-    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), bits, like));
+    fill_portable(text, bits, like);
+}
+
+/// The bitmaps over the byte lanes of `hakmem`: a kernel as a type so the body is inlined with the
+/// features of the level, not left a call outside them.
+fn fill_portable(text: &str, bits: &mut [u64], like: &mut [u64]) {
+    struct Starts<'a>(&'a [u8], &'a mut [u64], &'a mut [u64]);
+    impl Kernel for Starts<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run<I: Isa>(self, cpu: I) { starts(cpu, self.0, self.1, self.2) }
+    }
+    hakmem::isa::detect().call(Starts(text.as_bytes(), bits, like));
 }
 
 /// The room the words of a text were in, for the words of the next: [`words`] asks the allocator for two
@@ -142,7 +154,7 @@ impl Room {
 #[doc(hidden)]
 pub fn words_portable(text: &str) -> Words<'_> {
     let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
-    hakmem::dispatch!(|cpu| starts(cpu, text.as_bytes(), &mut bits, &mut like));
+    fill_portable(text, &mut bits, &mut like);
     Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
 }
 
@@ -179,7 +191,15 @@ impl<'a> Words<'a> {
     /// assert!(words.tokens().eq(["Don't", "pay", "3.50", "ok"]));
     /// ```
     pub fn tokens(&self) -> Tokens<'_, 'a> {
-        Tokens { text: self.pieces.text(), bits: self.pieces.bits(), like: self.word_bits(), word: 0, run: Run::default(), starts: [0; KEPT], ends: [0; KEPT], at: 0, started: 0, ended: 0 }
+        #[cfg(target_arch = "x86_64")]
+        let wide = is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vbmi2")
+            && is_x86_feature_detected!("popcnt");
+        #[cfg(not(target_arch = "x86_64"))]
+        let wide = false;
+        Tokens { text: self.pieces.text(), bits: self.pieces.bits(), like: self.word_bits(), word: 0, run: Run::default(), wide, base: 0, open: None, starts: [0; KEPT], ends: [0; KEPT], at: 0, ended: 0 }
     }
 
     /// The room these words are in, for the words of another text: [`Room`].
@@ -213,19 +233,19 @@ impl<'a> Words<'a> {
     }
 }
 
-/// How many words of the bitmaps are read at once for the words of a text, and how many starts and ends
-/// are kept of them: one of each for a byte, a start left over whose end is yet to come, and room for the
-/// sixteen that are written whether they are there or not.
+/// How many words of the bitmaps are read at once for the words of a text: four words are 256 bytes, so
+/// every offset within the window fits in a single `u8`. One slot at index 0 is kept when a word started in
+/// an earlier window, plus 64 trailing bytes for full-vector `vpcompressb` stores.
 const AHEAD: usize = 4;
-const KEPT: usize = 1 + 64 * AHEAD + 16;
+const KEPT: usize = 1 + 64 * AHEAD + 64;
 
 /// The pieces of a text that are words, from first to last: [`Words::tokens`].
 ///
 /// A word ends at the first start of a piece after its own, which is the addition of the kernel once
 /// more: a bit at every start of a word, passed over what starts no piece. So the starts are one bitmap
-/// and the ends another, and the two are read a few words at once into two lists, whose `k`th are a
-/// word. Reading a list asks nothing of what the text is; walking the bits a word at a time would guess
-/// at every word of the bitmap how many it has, and guess wrong.
+/// and the ends another, and four words at a time (256 bytes) are unpacked into byte offsets within that
+/// window. On AVX-512 VBMI2 each 64-bit word is unpacked by one `vpcompressb`; elsewhere by a 2 KiB
+/// byte table, with no loop over set bits.
 #[derive(Debug, Clone)]
 pub struct Tokens<'w, 'a> {
     text: &'a str,
@@ -234,48 +254,170 @@ pub struct Tokens<'w, 'a> {
     /// The word of the bitmaps to read next, and what the addition hands it.
     word: usize,
     run: Run,
-    starts: [usize; KEPT],
-    ends: [usize; KEPT],
-    /// The word to give next, and how many starts and ends are in the lists.
+    wide: bool,
+    /// Byte offset of the current 256-byte window, and a start carried from an earlier window if any.
+    base: usize,
+    open: Option<usize>,
+    starts: [u8; KEPT],
+    ends: [u8; KEPT],
+    /// The word to give next, and how many ends are in the window.
     at: usize,
-    started: usize,
     ended: usize,
 }
 
-/// Where the bits of `m` are, after the `n` of `out`: the first sixteen written without asking how many
-/// there are, as most often there are fewer.
-#[inline(always)]
-fn places(out: &mut [usize; KEPT], n: &mut usize, base: usize, mut m: u64) {
-    let count = m.count_ones() as usize;
-    let mut place = || { let p = base + m.trailing_zeros() as usize; m &= m.wrapping_sub(1); p };
-    let first: &mut [usize; 16] = out[*n..].first_chunk_mut().unwrap();
-    for o in first.iter_mut().take(8) { *o = place(); }
-    if count > 8 {
-        for o in first.iter_mut().skip(8) { *o = place(); }
-        for o in out[*n..][16..count.max(16)].iter_mut() { *o = place(); }
+/// For every byte `b`, the positions `0..=7` of its set bits packed from index 0.
+static BITPOS: [[u8; 8]; 256] = {
+    let mut t = [[0u8; 8]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let (mut m, mut k) = (b, 0);
+        while m != 0 {
+            t[b][k] = m.trailing_zeros() as u8;
+            m &= m - 1;
+            k += 1;
+        }
+        b += 1;
     }
-    *n += count;
+    t
+};
+
+/// Unpack a 4-word window into `u8` offsets with AVX-512 `vpcompressb`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,popcnt")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_window_wide(
+    bits_slice: &[u64],
+    like_slice: &[u64],
+    text_len: usize,
+    base_word: usize,
+    to: usize,
+    last: usize,
+    run: &mut Run,
+    starts: &mut [u8; KEPT],
+    ends: &mut [u8; KEPT],
+    started: &mut usize,
+    ended: &mut usize,
+) {
+    use core::arch::x86_64::*;
+    const IOTA: [u8; 64] = {
+        let mut a = [0u8; 64];
+        let mut i = 0;
+        while i < 64 { a[i] = i as u8; i += 1; }
+        a
+    };
+    // SAFETY: `IOTA` is 64 bytes; `*started` and `*ended` are at most `1 + 256` before each store
+    // and `KEPT == 1 + 256 + 64`.
+    unsafe {
+        let mut idx = _mm512_loadu_si512(IOTA.as_ptr().cast());
+        let step = _mm512_set1_epi8(64);
+        for w in base_word..to {
+            let bits = bits_slice.get(w).copied().unwrap_or(0) | ((w == last) as u64) << (text_len % 64);
+            let like = like_slice.get(w).copied().unwrap_or(0);
+            let end_mask = after(like, !bits, run);
+            _mm512_storeu_si512(starts.as_mut_ptr().add(*started).cast(), _mm512_maskz_compress_epi8(like, idx));
+            *started += like.count_ones() as usize;
+            _mm512_storeu_si512(ends.as_mut_ptr().add(*ended).cast(), _mm512_maskz_compress_epi8(end_mask, idx));
+            *ended += end_mask.count_ones() as usize;
+            idx = _mm512_add_epi8(idx, step);
+        }
+    }
+}
+
+/// Unpack a 4-word window into `u8` offsets portably via the 2 KiB byte table.
+#[allow(clippy::too_many_arguments)]
+fn fill_window_lut(
+    bits_slice: &[u64],
+    like_slice: &[u64],
+    text_len: usize,
+    base_word: usize,
+    to: usize,
+    last: usize,
+    run: &mut Run,
+    starts: &mut [u8; KEPT],
+    ends: &mut [u8; KEPT],
+    started: &mut usize,
+    ended: &mut usize,
+) {
+    let unpack = |out: &mut [u8; KEPT], n: &mut usize, base: u8, m: u64| {
+        if m == 0 { return; }
+        for k in 0..8usize {
+            let byte = ((m >> (8 * k)) & 0xFF) as usize;
+            let off = base + (8 * k) as u8;
+            // Each entry of `BITPOS` is <= 7 and `off` is a multiple of 8, so OR adds `off` to all 8 lanes.
+            let vals = u64::from_ne_bytes(BITPOS[byte]) | u64::from_ne_bytes([off; 8]);
+            // SAFETY: `*n <= 1 + 256` and `KEPT == 1 + 256 + 64`.
+            unsafe { out.as_mut_ptr().add(*n).cast::<[u8; 8]>().write_unaligned(vals.to_ne_bytes()); }
+            *n += (byte as u8).count_ones() as usize;
+        }
+    };
+    for w in base_word..to {
+        let bits = bits_slice.get(w).copied().unwrap_or(0) | ((w == last) as u64) << (text_len % 64);
+        let like = like_slice.get(w).copied().unwrap_or(0);
+        let end_mask = after(like, !bits, run);
+        let base = (64 * (w - base_word)) as u8;
+        unpack(starts, started, base, like);
+        unpack(ends, ended, base, end_mask);
+    }
 }
 
 impl Tokens<'_, '_> {
-    /// Reads on in the bitmaps until a word is in the lists. False at the end of the text.
+    /// Refills the 256-byte window and returns the first range of the new window, or `None` at the end.
     #[inline(never)]
-    fn more(&mut self) -> bool {
-        // A start whose end is not read yet stays, the first of the lists.
-        self.starts.copy_within(self.at..self.started, 0);
-        (self.at, self.started, self.ended) = (0, self.started - self.at, 0);
-        // The text ends a piece too: a bit past its last byte, in a word the bitmaps may not have.
+    fn more_next(&mut self) -> Option<Range<usize>> {
         let last = self.text.len() / 64;
-        while self.ended == 0 && self.word <= last {
-            for w in self.word..(self.word + AHEAD).min(last + 1) {
-                let bits = self.bits.get(w).copied().unwrap_or(0) | ((w == last) as u64) << (self.text.len() % 64);
-                let like = self.like.get(w).copied().unwrap_or(0);
-                places(&mut self.starts, &mut self.started, 64 * w, like);
-                places(&mut self.ends, &mut self.ended, 64 * w, after(like, !bits, &mut self.run));
+        while self.word <= last {
+            let base_word = self.word;
+            let to = (base_word + AHEAD).min(last + 1);
+            self.base = 64 * base_word;
+            let had_open = self.open;
+            let (mut started, mut ended) = (usize::from(had_open.is_some()), 0usize);
+
+            if self.wide {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: features verified when `self.wide` was set in `Words::tokens`.
+                unsafe {
+                    fill_window_wide(
+                        self.bits, self.like, self.text.len(), base_word, to, last,
+                        &mut self.run, &mut self.starts, &mut self.ends, &mut started, &mut ended,
+                    );
+                }
+            } else {
+                fill_window_lut(
+                    self.bits, self.like, self.text.len(), base_word, to, last,
+                    &mut self.run, &mut self.starts, &mut self.ends, &mut started, &mut ended,
+                );
             }
-            self.word = (self.word + AHEAD).min(last + 1);
+            self.word = to;
+
+            if ended == 0 {
+                if had_open.is_none() && started > 0 {
+                    self.open = Some(self.base + self.starts[0] as usize);
+                }
+                continue;
+            }
+
+            self.open = if started > ended {
+                Some(self.base + self.starts[ended] as usize)
+            } else {
+                None
+            };
+            self.at = 1;
+            self.ended = ended;
+            let s0 = had_open.unwrap_or_else(|| self.base + self.starts[0] as usize);
+            let e0 = self.base + self.ends[0] as usize;
+            return Some(s0..e0);
         }
-        self.ended != 0
+        None
+    }
+
+    #[inline]
+    fn next_range(&mut self) -> Option<Range<usize>> {
+        if self.at < self.ended {
+            let k = self.at;
+            self.at += 1;
+            return Some((self.base + self.starts[k] as usize)..(self.base + self.ends[k] as usize));
+        }
+        self.more_next()
     }
 }
 
@@ -284,14 +426,33 @@ impl<'a> Iterator for Tokens<'_, 'a> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a str> {
-        if self.at == self.ended && !self.more() { return None; }
-        let k = self.at;
-        self.at += 1;
-        Some(&self.text[self.starts[k]..self.ends[k]])
+        let r = self.next_range()?;
+        Some(&self.text[r])
+    }
+
+    #[inline]
+    fn fold<B, F>(mut self, mut init: B, mut f: F) -> B
+    where
+        F: FnMut(B, &'a str) -> B,
+    {
+        loop {
+            let (base, text) = (self.base, self.text);
+            let n = self.ended.min(KEPT);
+            let at = self.at.min(n);
+            for (&s, &e) in self.starts[at..n].iter().zip(&self.ends[at..n]) {
+                let (s, e) = (base + s as usize, base + e as usize);
+                init = f(init, &text[s..e]);
+            }
+            self.at = self.ended;
+            let Some(r) = self.more_next() else { return init };
+            init = f(init, &text[r]);
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.started - self.at + self.like.get(self.word..).map_or(0, |l| l.iter().map(|w| w.count_ones() as usize).sum());
+        let n = (self.ended - self.at)
+            + usize::from(self.open.is_some())
+            + self.like.get(self.word..).map_or(0, |l| l.iter().map(|w| w.count_ones() as usize).sum());
         (n, Some(n))
     }
 
@@ -311,10 +472,26 @@ impl Iterator for TokenRanges<'_, '_> {
 
     #[inline]
     fn next(&mut self) -> Option<Range<usize>> {
-        let t = &mut self.0;
-        if t.at == t.ended && !t.more() { return None; }
-        t.at += 1;
-        Some(t.starts[t.at - 1]..t.ends[t.at - 1])
+        self.0.next_range()
+    }
+
+    #[inline]
+    fn fold<B, F>(mut self, mut init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Range<usize>) -> B,
+    {
+        loop {
+            let base = self.0.base;
+            let n = self.0.ended.min(KEPT);
+            let at = self.0.at.min(n);
+            for (&s, &e) in self.0.starts[at..n].iter().zip(&self.0.ends[at..n]) {
+                let (s, e) = (base + s as usize, base + e as usize);
+                init = f(init, s..e);
+            }
+            self.0.at = self.0.ended;
+            let Some(r) = self.0.more_next() else { return init };
+            init = f(init, r);
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -812,6 +989,75 @@ mod wide {
                     m &= m - 1;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_wide_and_lut_match_on_edge_cases() {
+        let long_word = "a".repeat(700);
+        let exact_256 = "b".repeat(256);
+        let exact_512 = format!("{} {}", "c".repeat(255), "d".repeat(256));
+        let spaces_then_word = format!("{}{}", " ".repeat(600), "hello");
+        let dense_ascii = "a ".repeat(400);
+        let dense_cjk = "中".repeat(400);
+        let boundary_250 = format!("{} {}", " ".repeat(250), "w".repeat(5));
+        let cases: [&str; 11] = [
+            "",
+            " ",
+            "a",
+            "Don't pay 3.50, ok?",
+            &long_word,
+            &exact_256,
+            &exact_512,
+            &spaces_then_word,
+            &dense_ascii,
+            &dense_cjk,
+            &boundary_250,
+        ];
+        for text in cases {
+            let w = words(text);
+            let mut wide_it = w.tokens();
+            let mut lut_it = w.tokens();
+            lut_it.wide = false;
+
+            let expected_ranges: Vec<Range<usize>> = w.token_ranges().collect();
+            let expected_str: Vec<&str> = expected_ranges.iter().map(|r| &text[r.clone()]).collect();
+
+            // Check `.next()` and `size_hint()` at every step on both paths.
+            for it in [&mut wide_it, &mut lut_it] {
+                let mut got = Vec::new();
+                for rem in (0..=expected_str.len()).rev() {
+                    assert_eq!(it.size_hint(), (rem, Some(rem)));
+                    if let Some(tok) = it.next() {
+                        got.push(tok);
+                    } else {
+                        assert_eq!(rem, 0);
+                    }
+                }
+                assert_eq!(it.next(), None);
+                assert_eq!(it.size_hint(), (0, Some(0)));
+                assert_eq!(got, expected_str);
+            }
+
+            // Check `.fold()` on both `Tokens` and `TokenRanges`, both wide and LUT.
+            let mut lut_fold_tok = w.tokens();
+            lut_fold_tok.wide = false;
+            let got_fold_wide: Vec<&str> = w.tokens().fold(Vec::new(), |mut v, t| { v.push(t); v });
+            let got_fold_lut: Vec<&str> = lut_fold_tok.fold(Vec::new(), |mut v, t| { v.push(t); v });
+            assert_eq!(got_fold_wide, expected_str);
+            assert_eq!(got_fold_lut, expected_str);
+
+            let mut lut_ranges = w.token_ranges();
+            lut_ranges.0.wide = false;
+            let got_ranges_wide: Vec<Range<usize>> = w.token_ranges().fold(Vec::new(), |mut v, r| { v.push(r); v });
+            let got_ranges_lut: Vec<Range<usize>> = lut_ranges.fold(Vec::new(), |mut v, r| { v.push(r); v });
+            assert_eq!(got_ranges_wide, expected_ranges);
+            assert_eq!(got_ranges_lut, expected_ranges);
         }
     }
 }
