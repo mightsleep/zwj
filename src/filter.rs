@@ -29,41 +29,6 @@ pub fn told(lead: u8, next: u8) -> bool {
     TOLD.iter().any(|&(l, [first, last], _)| lead == l && (first..=last).contains(&next))
 }
 
-/// Sixteen bytes of a text asked of the filter: where its code points start, a bit a byte, or nothing
-/// where one of them may be a code point the rules look at. A CR LF across the first byte is told too. A
-/// code point that began before the sixteen was the matter of whoever passed its lead.
-///
-/// # Safety
-///
-/// The byte before `p` and the eighteen from it are read.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) unsafe fn block(p: *const u8) -> Option<u32> {
-    use core::arch::aarch64::*;
-    // SAFETY: NEON is of every aarch64 this is compiled for; the tables are 448 bytes.
-    unsafe {
-        let b = |x: u8| vdupq_n_u8(x);
-        let two = |at: usize| [vld1q_u8_x4(BYTES.as_ptr().add(at)), vld1q_u8_x4(BYTES.as_ptr().add(at + 64))];
-        let (g, v, lo, len) = (vld1q_u8_x4(BYTES.as_ptr()), two(64), two(192), two(320));
-        let (before, v0, v1, v2) = (vld1q_u8(p.sub(1)), vld1q_u8(p), vld1q_u8(p.add(1)), vld1q_u8(p.add(2)));
-        // A lead of two bytes is its own key; of three and four the byte after is added.
-        let lead = vcltq_u8(v0, b(0xE0));
-        let key = vqtbl4q_u8(g, vandq_u8(v0, b(63)));
-        let slot = vandq_u8(vbslq_u8(lead, key, vaddq_u8(key, v1)), b(0x7F));
-        let last = vbslq_u8(lead, v1, v2);
-        // A lookup of 128: an index past a table of 64 is zero of it.
-        let of = |t: &[uint8x16x4_t; 2]| vorrq_u8(vqtbl4q_u8(t[0], slot), vqtbl4q_u8(t[1], vsubq_u8(slot, b(64))));
-        // A byte is zero where a code point may be one the rules look at: the slot is its lead's, and its
-        // last byte is in the slot's interval.
-        let stopped = vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0));
-        if vminvq_u8(stopped) == 0 { return None; }
-        let crlf = vandq_u8(vceqq_u8(before, b(13)), vceqq_u8(v0, b(10)));
-        let weights = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
-        let starts = vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(v0), vdupq_n_s8(-65)), crlf), weights);
-        Some(vaddv_u8(vget_low_u8(starts)) as u32 | (vaddv_u8(vget_high_u8(starts)) as u32) << 8)
-    }
-}
-
 /// The tables a row of sixteen bytes at a time, each row twice over: what AVX2 looks a byte up in, in
 /// each half of a vector. Four rows of the key, and eight of whose a slot is, of an interval's first byte
 /// and of its length.
@@ -82,7 +47,7 @@ static ROWS: [[u8; 32]; 28] = {
 /// 64-bit bitset (8 bytes, repeated in both 128-bit lanes) of UTF-8 lead bytes `0xC0..=0xFF` that
 /// appear in at least one active filter slot. Any chunk containing no lead from this set is calm
 /// without touching the 128-slot tables.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static DANGER: [u8; 32] = {
     let mut t = [0u8; 32];
     let mut s = 0;
@@ -99,7 +64,7 @@ static DANGER: [u8; 32] = {
     t
 };
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static BIT_LUT: [u8; 32] = [
     1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -107,7 +72,7 @@ static BIT_LUT: [u8; 32] = [
 
 // Compile-time proof that the Stage-1.5 fast ranges for Hangul (`EA`/`ED`), kana (`E3`), fullwidth
 // (`EF`), and Arabic (`D8`/`D9`, matching `TOLD`) agree with `filter.bin` on every mid-byte.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = {
     const fn slot_of(lead: u8, b1: u8) -> usize {
         let g = BYTES[(lead & 63) as usize];
@@ -388,28 +353,189 @@ pub(crate) unsafe fn calm(text: &[u8], bounds: &mut [u64; crate::pieces::FEW / 6
     }
 }
 
-/// Pass consecutive 16-byte blocks through the NEON filter starting at byte `start`.
+/// Cold Stage-2 table lookup on NEON (28 table registers via `vqtbl4q_u8`/`vqtbx4q_u8`): kept out of
+/// line so the hot 64-byte Stage-1 loop uses only two table registers and never spills.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn stage2_table_neon(
+    v0: core::arch::aarch64::uint8x16_t,
+    v1: core::arch::aarch64::uint8x16_t,
+    v2: core::arch::aarch64::uint8x16_t,
+    calm_ar: core::arch::aarch64::uint8x16_t,
+) -> bool {
+    use core::arch::aarch64::*;
+    // SAFETY: NEON is of every aarch64 this is compiled for; `BYTES` is 448 bytes.
+    unsafe {
+        let b = |x: u8| vdupq_n_u8(x);
+        let two = |at: usize| [vld1q_u8_x4(BYTES.as_ptr().add(at)), vld1q_u8_x4(BYTES.as_ptr().add(at + 64))];
+        let (g, v, lo, len) = (vld1q_u8_x4(BYTES.as_ptr()), two(64), two(192), two(320));
+        let lead = vcltq_u8(v0, b(0xE0));
+        let key = vqtbl4q_u8(g, vandq_u8(v0, b(63)));
+        let slot = vandq_u8(vbslq_u8(lead, key, vaddq_u8(key, v1)), b(0x7F));
+        let last = vbslq_u8(lead, v1, v2);
+        let of = |t: &[uint8x16x4_t; 2]| vqtbx4q_u8(vqtbl4q_u8(t[0], slot), t[1], vsubq_u8(slot, b(64)));
+        let stopped = vorrq_u8(vorrq_u8(vqsubq_u8(vsubq_u8(last, of(&lo)), of(&len)), veorq_u8(of(&v), v0)), calm_ar);
+        vminvq_u8(stopped) != 0
+    }
+}
+
+/// Stage 1.5 + cold Stage 2 of the NEON filter: clears provably calm Hangul (`EA`/`ED`), kana (`E3`),
+/// fullwidth (`EF`), and Arabic (`D8`/`D9`) leads before calling [`stage2_table_neon`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn stage2_neon(p: *const u8, v0: core::arch::aarch64::uint8x16_t, d: core::arch::aarch64::uint8x16_t) -> bool {
+    use core::arch::aarch64::*;
+    unsafe {
+        let b = |x: u8| vdupq_n_u8(x);
+        let (v1, v2) = (vld1q_u8(p.add(1)), vld1q_u8(p.add(2)));
+
+        let is_ea = vceqq_u8(v0, b(0xEA));
+        let is_ed = vceqq_u8(v0, b(0xED));
+        let is_e3 = vceqq_u8(v0, b(0xE3));
+        let is_ef = vceqq_u8(v0, b(0xEF));
+        let is_d8 = vceqq_u8(v0, b(0xD8));
+        let is_d9 = vceqq_u8(v0, b(0xD9));
+
+        let calm_ko = vorrq_u8(
+            vandq_u8(is_ea, vcgeq_u8(v1, b(0xB0))),
+            vandq_u8(is_ed, vcltq_u8(v1, b(0x9E))),
+        );
+        let e3_stop = vandq_u8(
+            is_e3,
+            vorrq_u8(
+                vandq_u8(vceqq_u8(v1, b(0x80)), vandq_u8(vcgeq_u8(v2, b(0xAA)), vcleq_u8(v2, b(0xAF)))),
+                vandq_u8(vceqq_u8(v1, b(0x82)), vandq_u8(vcgeq_u8(v2, b(0x99)), vcleq_u8(v2, b(0x9A)))),
+            ),
+        );
+        let calm_e3 = vbicq_u8(is_e3, e3_stop);
+        let ef_bad = vorrq_u8(vceqq_u8(v1, b(0xAC)), vorrq_u8(vceqq_u8(v1, b(0xB8)), vceqq_u8(v1, b(0xBE))));
+        let calm_ef = vbicq_u8(is_ef, ef_bad);
+        let d8_stop = vandq_u8(
+            is_d8,
+            vorrq_u8(vcltq_u8(v1, b(0x86)), vandq_u8(vcgeq_u8(v1, b(0x90)), vcleq_u8(v1, b(0x9A)))),
+        );
+        let d9_stop = vandq_u8(
+            is_d9,
+            vorrq_u8(vceqq_u8(v1, b(0xB0)), vandq_u8(vcgeq_u8(v1, b(0x8B)), vcleq_u8(v1, b(0x9F)))),
+        );
+        let known_stop = vorrq_u8(e3_stop, vorrq_u8(d8_stop, d9_stop));
+        if vmaxvq_u8(known_stop) != 0 {
+            return false;
+        }
+        let calm_ar = vorrq_u8(is_d8, is_d9);
+        let calm = vorrq_u8(vorrq_u8(calm_ko, calm_e3), vorrq_u8(calm_ef, calm_ar));
+        let rem = vbicq_u8(d, calm);
+        if vmaxvq_u8(rem) == 0 {
+            return true;
+        }
+        stage2_table_neon(v0, v1, v2, calm_ar)
+    }
+}
+
+/// Sixteen bytes with NEON: Stage 1 rejects non-calm leads with two `vqtbl1q_u8`, Stage 1.5/2 runs
+/// only when a dangerous lead is present.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn check_neon(
+    p: *const u8,
+    danger_tbl: core::arch::aarch64::uint8x16_t,
+    bit_tbl: core::arch::aarch64::uint8x16_t,
+    weights: core::arch::aarch64::uint8x16_t,
+) -> Option<u32> {
+    use core::arch::aarch64::*;
+    unsafe {
+        let v0 = vld1q_u8(p);
+        let hi = vsubq_u8(vshrq_n_u8::<3>(v0), vdupq_n_u8(24));
+        let d = vandq_u8(vqtbl1q_u8(danger_tbl, hi), vqtbl1q_u8(bit_tbl, vandq_u8(v0, vdupq_n_u8(7))));
+        if vmaxvq_u8(d) != 0 && !stage2_neon(p, v0, d) {
+            return None;
+        }
+        let before = vld1q_u8(p.sub(1));
+        let crlf = vandq_u8(vceqq_u8(before, vdupq_n_u8(13)), vceqq_u8(v0, vdupq_n_u8(10)));
+        let starts = vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(v0), vdupq_n_s8(-65)), crlf), weights);
+        Some(vaddv_u8(vget_low_u8(starts)) as u32 | (vaddv_u8(vget_high_u8(starts)) as u32) << 8)
+    }
+}
+
+/// Pass consecutive blocks through the NEON filter starting at byte `start`: 64 bytes at a time via
+/// Stage-1 (`DANGER`) with a single `vmaxvq_u8` and `vpaddq_u8` 64-bit reduction, falling back per
+/// 16-byte chunk to Stage 1.5/2 only when needed.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn run(bytes: &[u8], start: usize, bits: &mut [u64]) -> usize {
+    use core::arch::aarch64::*;
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     assert!(start >= 1 && bits.len() >= bytes.len().div_ceil(64) + 1);
-    let (mut i, mut w, mut b) = (start, start >> 6, start & 63);
-    let mut acc = bits[w];
-    while i + STEP + 2 <= bytes.len() {
-        let Some(starts) = (unsafe { block(bytes.as_ptr().add(i)) }) else { break };
-        let m = u64::from(starts);
-        acc |= m << b;
-        if b >= 48 {
-            bits[w] = acc;
-            w += 1;
-            acc = if b > 48 { m >> (64 - b) } else { 0 };
-            b -= 48;
-        } else {
-            b += 16;
+    unsafe {
+        let danger_tbl = vld1q_u8(DANGER.as_ptr());
+        let bit_tbl = vld1q_u8(BIT_LUT.as_ptr());
+        let weights = vld1q_u8(WEIGHTS.as_ptr());
+        let (c24, c7, cr, lf, bf) = (vdupq_n_u8(24), vdupq_n_u8(7), vdupq_n_u8(13), vdupq_n_u8(10), vdupq_n_s8(-65));
+        let (mut i, mut w, mut bit) = (start, start >> 6, start & 63);
+        let mut acc = *bits.get_unchecked(w);
+        while i + 66 <= bytes.len() {
+            let p = bytes.as_ptr().add(i);
+            let v = [vld1q_u8(p), vld1q_u8(p.add(16)), vld1q_u8(p.add(32)), vld1q_u8(p.add(48))];
+            let danger_of = |x: uint8x16_t| {
+                vandq_u8(vqtbl1q_u8(danger_tbl, vsubq_u8(vshrq_n_u8::<3>(x), c24)), vqtbl1q_u8(bit_tbl, vandq_u8(x, c7)))
+            };
+            let d = [danger_of(v[0]), danger_of(v[1]), danger_of(v[2]), danger_of(v[3])];
+            let all_d = vorrq_u8(vorrq_u8(d[0], d[1]), vorrq_u8(d[2], d[3]));
+            let starts_w = |x: uint8x16_t, prev: uint8x16_t| {
+                let crlf = vandq_u8(vceqq_u8(prev, cr), vceqq_u8(x, lf));
+                vandq_u8(vbicq_u8(vcgtq_s8(vreinterpretq_s8_u8(x), bf), crlf), weights)
+            };
+            if vmaxvq_u8(all_d) == 0 {
+                let p0 = starts_w(v[0], vld1q_u8(p.sub(1)));
+                let p1 = starts_w(v[1], vld1q_u8(p.add(15)));
+                let p2 = starts_w(v[2], vld1q_u8(p.add(31)));
+                let p3 = starts_w(v[3], vld1q_u8(p.add(47)));
+                let lo = vpaddq_u8(p0, p1);
+                let hi = vpaddq_u8(p2, p3);
+                let sum = vpaddq_u8(lo, hi);
+                let m = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sum, sum)));
+                *bits.get_unchecked_mut(w) = acc | (m << bit);
+                w += 1;
+                acc = if bit > 0 { m >> (64 - bit) } else { 0 };
+                i += 64;
+                continue;
+            }
+            for k in 0..4usize {
+                if vmaxvq_u8(d[k]) != 0 && !stage2_neon(p.add(16 * k), v[k], d[k]) {
+                    *bits.get_unchecked_mut(w) = acc;
+                    return i;
+                }
+                let prev = vld1q_u8(p.offset(16 * k as isize - 1));
+                let s = starts_w(v[k], prev);
+                let m = u64::from(vaddv_u8(vget_low_u8(s))) | (u64::from(vaddv_u8(vget_high_u8(s))) << 8);
+                acc |= m << bit;
+                if bit >= 48 {
+                    *bits.get_unchecked_mut(w) = acc;
+                    w += 1;
+                    acc = if bit > 48 { m >> (64 - bit) } else { 0 };
+                    bit -= 48;
+                } else {
+                    bit += 16;
+                }
+                i += 16;
+            }
         }
-        i += STEP;
+        while i + STEP + 2 <= bytes.len() {
+            let Some(starts) = check_neon(bytes.as_ptr().add(i), danger_tbl, bit_tbl, weights) else { break };
+            let m = u64::from(starts);
+            acc |= m << bit;
+            if bit >= 48 {
+                *bits.get_unchecked_mut(w) = acc;
+                w += 1;
+                acc = if bit > 48 { m >> (64 - bit) } else { 0 };
+                bit -= 48;
+            } else {
+                bit += 16;
+            }
+            i += STEP;
+        }
+        *bits.get_unchecked_mut(w) = acc;
+        i
     }
-    bits[w] = acc;
-    i
 }
 
 /// How many bytes the filter is asked of at a time.
@@ -424,19 +550,27 @@ pub(crate) unsafe fn run(_: &[u8], start: usize, _: &mut [u64]) -> usize {
     start
 }
 
-/// The bitmap of a short text where the filter lets all of it through, which is most short texts that are
-/// not ASCII. Where it stops, the step it stopped at, and then `bounds` are not to be used; nor are the
-/// bits past the text. `bounds` come in zero.
+/// The bitmap of a short text where the NEON filter lets all of it through. Where it stops, returns
+/// `Err(at)` with `bounds` holding the valid starts up to `at`.
 #[cfg(target_arch = "aarch64")]
 pub fn calm(text: &[u8], bounds: &mut [u64; crate::pieces::FEW / 64]) -> Result<(), usize> {
+    use core::arch::aarch64::*;
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     assert!(text.len() <= crate::pieces::FEW);
-    // A byte before the text and two after it are asked: the text stands among zeros.
-    let mut buf = [0u8; 1 + crate::pieces::FEW + 18];
-    buf[1..1 + text.len()].copy_from_slice(text);
-    for at in (0..text.len()).step_by(16) {
-        // SAFETY: the copy has a byte before and eighteen after every sixteen of the text.
-        let starts = unsafe { block(buf.as_ptr().add(1 + at)) };
-        bounds[at / 64] |= u64::from(starts.ok_or(at)?) << (at % 64);
+    unsafe {
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 1 + crate::pieces::FEW + STEP + 2];
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        let pad_end = 1 + text.len().next_multiple_of(STEP) + 2;
+        *ptr = 0;
+        core::ptr::copy_nonoverlapping(text.as_ptr(), ptr.add(1), text.len());
+        core::ptr::write_bytes(ptr.add(1 + text.len()), 0, pad_end - (1 + text.len()));
+        let danger_tbl = vld1q_u8(DANGER.as_ptr());
+        let bit_tbl = vld1q_u8(BIT_LUT.as_ptr());
+        let weights = vld1q_u8(WEIGHTS.as_ptr());
+        for at in (0..text.len()).step_by(STEP) {
+            let starts = check_neon(ptr.add(1 + at), danger_tbl, bit_tbl, weights).ok_or(at)?;
+            bounds[at / 64] |= u64::from(starts) << (at % 64);
+        }
+        Ok(())
     }
-    Ok(())
 }

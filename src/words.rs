@@ -631,6 +631,19 @@ const fn bits<const K: usize>(t: [u8; K]) -> [u8; K] {
 
 static ASCII_BITS: [u8; 128] = bits(ASCII);
 const WHOLE: [u8; 16] = bits(whole(PENDING));
+/// Initial per-byte class bits for all 256 byte values (`0..128` ASCII, `0x80..0xBF` continuation `NO`,
+/// `0xE0..0xEF` `WHOLE`, other leads `YET`), used in one `lut256` where `Lanes::TABLE256` is true
+/// (NEON `vqtbl4`/`vqtbx4` and `Portable`).
+static INIT_256: [u8; 256] = {
+    let mut t = [NO; 256];
+    let mut i = 0;
+    while i < 128 { t[i] = ASCII_BITS[i]; i += 1; }
+    i = 0xC0;
+    while i < 256 { t[i] = YET; i += 1; }
+    i = 0;
+    while i < 16 { t[0xE0 + i] = WHOLE[i]; i += 1; }
+    t
+};
 static UNDER: [[u8; 64]; 16] = {
     let (under, mut t, mut lead) = (under(PENDING), [[0; 64]; 16], 0);
     while lead < 16 { t[lead] = bits(under[lead]); lead += 1; }
@@ -700,10 +713,14 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) -> u
         let v = if 64 * i + 66 <= bytes.len() {
             let load = |d: usize| I::U8x64::load(cpu, &bytes[64 * i + d..64 * i + d + 64]);
             let (v, v1, v2) = (load(0), load(1), load(2));
-            let lead = v.cmp_ge(at(0xC0));
-            let mut classes = low.permute(v).blend(high.permute(v), v.cmp_ge(at(64)));
-            classes = classes.blend(at(NO), v.cmp_ge(at(0x80))).blend(at(YET), lead);
-            classes = classes.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))));
+            let mut classes = if I::U8x64::TABLE256 {
+                v.lut256(&INIT_256)
+            } else {
+                let lead = v.cmp_ge(at(0xC0));
+                let c = low.permute(v).blend(high.permute(v), v.cmp_ge(at(64)));
+                let c = c.blend(at(NO), v.cmp_ge(at(0x80))).blend(at(YET), lead);
+                c.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))))
+            };
             // What is kept is asked only where a code point has no class yet, which is asked once: not of
             // ASCII, nor of ideographs. Skip permutes for leads/rows that don't match any remaining `YET` lane.
             let lead_hit = |x: u8| v.cmp_eq(at(x));

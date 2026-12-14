@@ -706,8 +706,7 @@ impl Segmenter {
                     return bits;
                 }
                 // The table is told where the filter stopped, and does not ask it of those bytes again.
-                #[cfg(target_arch = "x86_64")]
-                Err(at) if at >= 32 => return self.few_stopped(text, bits, at, at + crate::filter::STEP),
+                Err(at) if at >= crate::filter::STEP => return self.few_stopped(text, bits, at, at + crate::filter::STEP),
                 Err(at) => return self.few_from(text, 0, at + crate::filter::STEP),
             }
         }
@@ -718,7 +717,7 @@ impl Segmenter {
     /// of its code points up to there. All before the stop is let through: the table goes from the code
     /// point before the stop, which nothing before it reaches, as it is calm and so are all before it. Its
     /// own bit is the filter's, which knows a CR before an LF; and the filter is not asked before `ask`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(never)]
     fn few_stopped(&self, text: &str, mut bits: [u64; FEW / 64], stop: usize, ask: usize) -> [u64; FEW / 64] {
         let bytes = text.as_bytes();
