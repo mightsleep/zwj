@@ -554,8 +554,7 @@ unsafe fn precise(stops: u64, v0: __m512i, v1: __m512i) -> u64 {
 /// after a control does not stick, which is asked of the code point before it. Inlined: a call would have
 /// the chunk put away all it keeps in vector registers, which costs a text of Arabic more than half of
 /// what this way gains it.
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
+#[inline(always)]
 unsafe fn sparse(k: &K, p: *const u8, stops: u64) -> Option<u64> {
     unsafe {
         let (mut left, mut gone) = (stops, 0u64);
@@ -702,6 +701,60 @@ pub unsafe fn kernel(t: &Tables, buf: &[u8], before: usize, chunks: usize, bound
         let mut seen = Seen { a: none, b: none, armed: false, join: 0, odd: 0, ctl: false, pre: false, jam: false, fast: false, prev: false, until: core::ptr::null(), step: 0 };
         let text = buf.as_ptr().add(before);
         for (c, out) in bounds.iter_mut().enumerate().take(chunks) { *out = chunk(&k, &mut seen, text.add(64 * c)); }
+    }
+}
+
+/// The boundaries of `len` bytes of the text at `buf[before..]`, written `shift` bits up into `bounds`
+/// (`shift` in `1..64`), with bits past `shift + len` zeroed; returns how many bits are set.
+///
+/// Initializes every word of `bounds`. Reads 4 bytes before the text and, after the last chunk, 8 bytes.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,bmi1,bmi2,popcnt,lzcnt")]
+pub(crate) unsafe fn kernel_shifted(
+    t: &Tables,
+    buf: &[u8],
+    before: usize,
+    len: usize,
+    shift: usize,
+    bounds: &mut [core::mem::MaybeUninit<u64>],
+) -> usize {
+    let chunks = len.div_ceil(64);
+    assert!(
+        len > 0
+            && (1..64).contains(&shift)
+            && before >= 4
+            && buf.len() >= before + 64 * chunks + 8
+            && bounds.len() >= (shift + len).div_ceil(64)
+    );
+    unsafe {
+        let two = |a: &[u8; 128]| [_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(a.as_ptr().add(64).cast())];
+        let k = K { t, start: buf.as_ptr().add(before), lo: two(&t.lo), len: two(&t.len), g: _mm512_loadu_si512(t.g.as_ptr().cast()), v: two(&t.v) };
+        let none = Block { slot: _mm512_set1_epi8(-1), props: _mm512_setzero_si512(), row: [_mm512_setzero_si512(); 5], indic: false, idle: 0 };
+        let mut seen = Seen { a: none, b: none, armed: false, join: 0, odd: 0, ctl: false, pre: false, jam: false, fast: false, prev: false, until: core::ptr::null(), step: 0 };
+        let text = buf.as_ptr().add(before);
+        let rshift = 64 - shift;
+        let (mut carry, mut last, mut count) = (0u64, 0u64, 0usize);
+        for (c, slot) in bounds[..chunks].iter_mut().enumerate() {
+            let raw = chunk(&k, &mut seen, text.add(64 * c));
+            last = (raw << shift) | carry;
+            slot.write(last);
+            count += last.count_ones() as usize;
+            carry = raw >> rshift;
+        }
+        let end = shift + len;
+        if end <= 64 * chunks {
+            if end % 64 != 0 {
+                let masked = last & ((1u64 << (end % 64)) - 1);
+                bounds[chunks - 1].write(masked);
+                count = count - last.count_ones() as usize + masked.count_ones() as usize;
+            }
+            bounds[chunks..].fill(core::mem::MaybeUninit::new(0));
+        } else {
+            let tail = carry & ((1u64 << (end - 64 * chunks)) - 1);
+            bounds[chunks].write(tail);
+            count += tail.count_ones() as usize;
+            bounds[chunks + 1..].fill(core::mem::MaybeUninit::new(0));
+        }
+        count
     }
 }
 

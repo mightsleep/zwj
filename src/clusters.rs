@@ -731,24 +731,28 @@ impl Segmenter {
         }
         let until = t + over.len_utf8();
         let mid_len = until - e;
-        let mid_chunks = mid_len.div_ceil(64);
-        b.fit(mid_len);
-        // SAFETY: `with` saw the features the kernel is compiled for, and `bytes[e - BEFORE..until + AFTER]`
-        // has `BEFORE` bytes before and `AFTER` after `text[e..until]`.
-        unsafe { crate::kernel::kernel(&self.k, &bytes[e - BEFORE..until + AFTER], BEFORE, mid_chunks, &mut b.bounds) };
-        if mid_len % 64 != 0 { b.bounds[mid_chunks - 1] &= (1u64 << (mid_len % 64)) - 1; }
-        // The bitmap of the middle is the bitmap of the text, `e` bits down. Count bits in the same pass.
-        let mut bits = core::mem::take(&mut b.bounds);
-        bits.resize(len.div_ceil(64), 0);
-        let mut count = 0usize;
-        for w in (1..bits.len()).rev() {
-            let v = bits[w] << e | bits[w - 1] >> (64 - e);
-            bits[w] = v;
-            count += v.count_ones() as usize;
-        }
+        let words = len.div_ceil(64);
+        let mut bits = Vec::with_capacity(words);
+        // SAFETY: `with` saw the features the kernel is compiled for, `bytes[e - BEFORE..until + AFTER]`
+        // has `BEFORE` bytes before and `AFTER` after `text[e..until]`, and `kernel_shifted` writes every
+        // word of `bits[..words]`.
+        let mut count = unsafe {
+            let n = crate::kernel::kernel_shifted(
+                &self.k,
+                &bytes[e - BEFORE..until + AFTER],
+                BEFORE,
+                mid_len,
+                e,
+                &mut bits.spare_capacity_mut()[..words],
+            );
+            bits.set_len(words);
+            n
+        };
         // Up to the code point the middle starts at, the start says.
         let keep = !0u64 >> (63 - e);
-        bits[0] = bits[0] << e & !keep | self.copied(&text[..e + first.len_utf8()], b).0[0] & keep;
+        let head = self.copied(&text[..e + first.len_utf8()], b).0[0];
+        count -= bits[0].count_ones() as usize;
+        bits[0] = (bits[0] & !keep) | (head & keep);
         count += bits[0].count_ones() as usize;
         // After the one the end starts at, the end says; the middle said the same up to its own end.
         for (w, &x) in self.copied(&text[t..], b).0.iter().enumerate() {
