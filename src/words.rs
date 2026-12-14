@@ -761,9 +761,18 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) -> u
             }
             I::U8x64::load(cpu, &classes)
         };
-        // A mask a bit of the classes; what was looked up one by one has its bits beside.
-        let bit = |k: u32| v.and(at(1 << k)).cmp_eq(at(1 << k)).to_bitmask() & !yet | one[k as usize];
-        let (l, d, o, n, s, a, b, x) = (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7));
+        // Two short doubling chains (bits 7..4 and 3..0) shift every bit of each class byte into its
+        // top bit for `to_bitmask`: keeps latency to 3 adds while dropping 16 masks and compares.
+        let keep = !yet;
+        let (mut hi, mut lo) = (v, v.shl(4));
+        let x = hi.to_bitmask() & keep | one[7]; hi = hi.add(hi);
+        let n = lo.to_bitmask() & keep | one[3]; lo = lo.add(lo);
+        let b = hi.to_bitmask() & keep | one[6]; hi = hi.add(hi);
+        let o = lo.to_bitmask() & keep | one[2]; lo = lo.add(lo);
+        let a = hi.to_bitmask() & keep | one[5]; hi = hi.add(hi);
+        let d = lo.to_bitmask() & keep | one[1]; lo = lo.add(lo);
+        let s = hi.to_bitmask() & keep | one[4];
+        let l = lo.to_bitmask() & keep | one[0];
         let later = x & !a & !b;
         let (cr, lf, nl) = (n & a, n & b, n);
         // What is passed over, but for what starts a line: that is a code point as any other, of no class.
