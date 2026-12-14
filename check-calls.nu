@@ -13,10 +13,18 @@
 # It fails where a function that should have been inlined is in the binary, or where a kernel calls
 # anything but the table's own functions and a panic.
 
-# Functions that are never to be in a binary by themselves.
-const LEFT = 'core::core_arch::|hakmem::lanes::|SpecArrayEq|zwj::kinds::Kinds>::(chunk|keep)'
-# The functions that are kernels: the trampolines of the levels, and ours for AVX-512.
-const KERNEL = 'trampoline::<.*zwj::|Level>::call::<zwj::|zwj::[a-z0-9_]+::wide::|zwj::utf8::pass'
+# Functions that are never to be in a binary by themselves: the intrinsics and the lanes, and those of
+# ours that have the features and are still meant to be part of their caller. `kernel::whole` is not
+# among them: it is cold and kept out on purpose, with the features its own.
+const LEFT = 'core::core_arch::|hakmem::lanes::|SpecArrayEq|zwj::kinds::Kinds>::(chunk|keep)|zwj::kernel::sparse'
+# The functions that are kernels: the trampolines of the levels, and every function of ours that has
+# `#[target_feature]` and is entered from outside.
+const KERNEL = 'trampoline::<.*zwj::|Level>::call::<zwj::|zwj::[a-z0-9_]+::wide::|zwj::utf8::pass|zwj::kernel::(kernel|calm|stops|whole)|zwj::words::fill_window_wide|zwj::pipeline::direct|zwj::filter::block'
+# The entries a reading is to have met. One that no binary holds was not read: nothing calls it there.
+const ENTRIES = [
+    'zwj::kernel::kernel' 'zwj::kernel::calm' 'zwj::kernel::stops' 'zwj::pipeline::direct' 'zwj::pipeline::direct_on'
+    'zwj::filter::block' 'zwj::utf8::pass' 'zwj::words::wide::starts' 'zwj::words::fill_window_wide' 'zwj::wraps::wide::breaks'
+]
 # What a kernel may call: a panic, and what of ours has no lanes in it. A function of ours with lanes in
 # it that was left a call shows by the first list.
 const MAY = 'panic|_fail|zwj::|_3zwj|_Unwind_Resume|^\*%'
@@ -36,7 +44,9 @@ def read [binary: path] {
             }
             END { for (k in seen) print seen[k] "\t" k }'#
         | lines | parse "{times}\t{kernel}\t{calls}")
-    { binary: $binary, left: $left, calls: $calls }
+    let names = (^nm -C $binary | lines | where $it =~ ' [tT] ' | each { str replace -r '^\S+ \S ' '' })
+    let met = ($ENTRIES | where { |e| $names | any { |n| ($n == $e) or ($n | str starts-with $"($e)::") } })
+    { binary: $binary, left: $left, calls: $calls, met: $met }
 }
 
 def main [...binaries: path] {
@@ -51,5 +61,7 @@ def main [...binaries: path] {
         if ($f.left | is-not-empty) { print "  left a function by itself:"; $f.left | uniq -c | each { |r| print $"    ($r.count)  ($r.value)" } }
         if ($f.calls | is-not-empty) { print "  called from a kernel:"; $f.calls | sort-by kernel | each { |r| print $"    ($r.times)  ($r.kernel | str substring 0..110)  ->  ($r.calls | str substring 0..110)" } }
     }
+    let unread = ($ENTRIES | where { |e| $found | all { |f| $e not-in $f.met } })
+    if ($unread | is-not-empty) { print $"not in any binary read, so not checked: ($unread | str join ', ')" }
     if ($found | any { |f| ($f.left | is-not-empty) or ($f.calls | is-not-empty) }) { exit 1 }
 }
