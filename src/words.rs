@@ -645,8 +645,9 @@ static ROWS: [u8; WORDS.len() - 2 * BLOCKS] = {
 };
 
 /// A row kept: the lead its code points have and, of three bytes, the byte after it; and its 64 classes.
+/// The two bytes are kept beside the lanes of them: lanes asked whether they are equal are left a call.
 #[derive(Clone, Copy)]
-struct Row<V> { lead: V, next: V, two: V, classes: V }
+struct Row<V> { lead: V, next: V, two: V, classes: V, is: (u8, u8) }
 
 /// The class of the code point that starts at byte `p` of a text.
 #[inline(always)]
@@ -690,7 +691,7 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
     let at = |c: u8| I::U8x64::splat(cpu, c);
     let (low, high) = (I::U8x64::load(cpu, &ASCII_BITS[..64]), I::U8x64::load(cpu, &ASCII_BITS[64..]));
     // No byte of a text is 0xFF: a row that no code point has.
-    let mut rows = [Row { lead: at(0xFF), next: at(0), two: at(0), classes: at(0) }; 4];
+    let mut rows = [Row { lead: at(0xFF), next: at(0), two: at(0), classes: at(0), is: (0xFF, 0) }; 4];
     // And two leads of three bytes kept, each with the classes under it by the byte after: Hangul past its
     // whole leads, the kana.
     let mut leads = [(0xFFu8, at(YET)); 2];
@@ -744,12 +745,11 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
                 }
                 if new == 2 || x >= 0xF0 { continue; }
                 let (block, next, two) = if x < 0xE0 { (x as usize & 0x1F, 0, 0xFF) } else { ((x as usize & 0x0F) << 6 | y as usize & 0x3F, y, 0) };
-                let known = |r: &Row<I::U8x64>| r.lead == at(x) && (two != 0 || r.next == at(y));
-                if rows.iter().any(known) { continue; }
+                if rows.iter().any(|r| r.is.0 == x && (two != 0 || r.is.1 == y)) { continue; }
                 let row = WORDS[2 * block] as usize | (WORDS[2 * block + 1] as usize) << 8;
                 let k = (0..4).min_by_key(|&k| hits[k]).unwrap();
                 hits[k] = u32::MAX;
-                rows[k] = Row { lead: at(x), next: at(next), two: at(two), classes: I::U8x64::load(cpu, &ROWS[64 * row..][..64]) };
+                rows[k] = Row { lead: at(x), next: at(next), two: at(two), classes: I::U8x64::load(cpu, &ROWS[64 * row..][..64]), is: (x, next) };
                 new += 1;
             }
             classes
