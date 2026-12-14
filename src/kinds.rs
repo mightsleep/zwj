@@ -48,13 +48,16 @@ impl Table {
     }
 }
 
-/// A row kept: the lead its code points have and, of three bytes, the byte after it; and its 64 kinds.
+/// A super-row kept: a pair of adjacent 64-codepoint rows (128 code points) looked up in one `vpermi2b`.
+/// For two-byte code points `lead` is even (`lead & !1`) and bit 0 of the lead selects `lo` vs `hi`;
+/// for three-byte code points `next` is even (`next & !1`) and bit 0 of the second byte selects `lo` vs `hi`.
 #[derive(Clone, Copy)]
 struct Row {
     lead: u8,
     next: u8,
     two: bool,
-    kinds: __m512i,
+    lo: __m512i,
+    hi: __m512i,
 }
 
 /// The table in registers, and what the text has shown so far: the rows and the leads kept.
@@ -94,7 +97,7 @@ impl Kinds {
         // SAFETY: the tables are as long as what is read of them: 64 bytes twice, and 16.
         let (low, high, whole) = unsafe { (_mm512_loadu_si512(t.ascii.as_ptr().cast()), _mm512_loadu_si512(t.ascii.as_ptr().add(64).cast()), _mm512_broadcast_i32x4(_mm_loadu_si128(t.whole.as_ptr().cast()))) };
         let none = _mm512_setzero_si512();
-        Kinds { t, low, high, whole, rows: [Row { lead: 0xFF, next: 0, two: false, kinds: none }; 4], leads: [(0xFF, none); 2] }
+        Kinds { t, low, high, whole, rows: [Row { lead: 0xFF, next: 0, two: false, lo: none, hi: none }; 4], leads: [(0xFF, none); 2] }
     }
 
     /// The kinds of the chunk `i` of a text.
@@ -131,14 +134,27 @@ impl Kinds {
                 *n = hit;
             }
         }
-        if _mm512_cmpeq_epi8_mask(c, yet) != 0 {
+        let mut rem = _mm512_cmpeq_epi8_mask(c, yet);
+        if rem != 0 {
             for (r, n) in self.rows.iter().zip(&mut hits) {
-                let two: __mmask64 = if r.two { !0 } else { 0 };
-                let hit = _mm512_cmpeq_epi8_mask(v, at(r.lead)) & (_mm512_cmpeq_epi8_mask(v1, at(r.next)) | two);
-                c = _mm512_mask_permutexvar_epi8(c, hit, _mm512_mask_blend_epi8(two, v2, v1), r.kinds);
+                if r.lead == 0xFF { continue; }
+                // Continuation bytes (`10xxxxxx`) always have bit 6 clear, so `(prev << 6 & 0x40) | cur`
+                // forms a 7-bit index (0..127) across the pair of adjacent 64-entry rows.
+                let (hit, idx) = if r.two {
+                    let hit = _mm512_cmpeq_epi8_mask(_mm512_and_si512(v, at(0xFE)), at(r.lead));
+                    let idx = _mm512_ternarylogic_epi64::<0xEA>(_mm512_slli_epi16::<6>(v), at(0x40), v1);
+                    (hit, idx)
+                } else {
+                    let hit = _mm512_cmpeq_epi8_mask(v, at(r.lead)) & _mm512_cmpeq_epi8_mask(_mm512_and_si512(v1, at(0xFE)), at(r.next));
+                    let idx = _mm512_ternarylogic_epi64::<0xEA>(_mm512_slli_epi16::<6>(v1), at(0x40), v2);
+                    (hit, idx)
+                };
+                c = _mm512_mask_mov_epi8(c, hit, _mm512_permutex2var_epi8(r.lo, idx, r.hi));
                 *n = hit;
+                rem &= !hit;
+                if rem == 0 { break; }
             }
-            left = _mm512_cmpeq_epi8_mask(c, yet);
+            left = rem;
         }
         Chunk { kinds: c, left, high, lead, whole, there: all, hits, lead_hits, new: 0, new_lead: false }
     }
@@ -160,11 +176,21 @@ impl Kinds {
             return;
         }
         if chunk.new == 2 || lead >= 0xF0 { return; }
-        let (block, next, two) = if lead < 0xE0 { (lead as usize & 0x1F, 0, true) } else { ((lead as usize & 0x0F) << 6 | next as usize & 0x3F, next, false) };
+        let (lead, next, two, block) = if lead < 0xE0 {
+            (lead & !1, 0, true, lead as usize & 0x1E)
+        } else {
+            (lead, next & !1, false, (lead as usize & 0x0F) << 6 | next as usize & 0x3E)
+        };
         if self.rows.iter().any(|r| r.lead == lead && (two || r.next == next)) { return; }
         let k = (0..4).min_by_key(|&k| chunk.hits[k].count_ones()).unwrap();
         chunk.hits[k] = !0;
-        self.rows[k] = Row { lead, next, two, kinds: load(&self.t.rows[self.t.row(block)..]) };
+        self.rows[k] = Row {
+            lead,
+            next,
+            two,
+            lo: load(&self.t.rows[self.t.row(block)..]),
+            hi: load(&self.t.rows[self.t.row(block + 1)..]),
+        };
         chunk.new += 1;
     }
 }
