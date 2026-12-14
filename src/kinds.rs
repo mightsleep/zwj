@@ -101,7 +101,7 @@ impl Kinds {
     }
 
     /// The kinds of the chunk `i` of a text.
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,bmi1,bmi2,popcnt,lzcnt")]
     pub(crate) fn chunk(&self, bytes: &[u8], i: usize) -> Chunk {
         // SAFETY: every load below is of 64 bytes that are there.
@@ -161,7 +161,7 @@ impl Kinds {
 
     /// A code point that was told one by one, at byte `p` of the text: its row is kept for the chunks to
     /// come, in the place of the one this chunk used least; two a chunk at the most. Of a whole chunk only.
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,bmi1,bmi2,popcnt,lzcnt")]
     pub(crate) fn keep(&mut self, chunk: &mut Chunk, bytes: &[u8], p: usize) {
         // SAFETY: a row is 64 bytes of the table.
