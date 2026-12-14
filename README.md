@@ -510,6 +510,40 @@ jamo, a ZWJ, a virama, goes by the table from the same state. In 16
 megabytes of each of nine Wikipedias that was 0.7 % of the chunks of
 Hindi and less elsewhere.
 
+### With AVX2
+
+There is no `vpcompressb` there, and a table of 64 kinds is two lookups
+of 32. So nothing is taken out and no state is looked up: the chunk is
+turned into boards, words of 64 bits with a bit a byte, as a chess
+engine has its pieces. The kinds are told as the words tell their
+classes, over the byte lanes of
+[hakmem](https://github.com/mightsleep/hakmem). A kind has a number of
+six bits, and six boards hold it; a seventh has the bytes that start no
+code point.
+
+- The rules are gates over the boards: 255 ANDs, ORs and NOTs of whole
+  words, written by a program from the table (ABC minimises them) and
+  held to it by a test, every state and every two kinds after it. The
+  numbers of the kinds are chosen so that the gates are few.
+- What the 102 states remember is eight bits that the links ask, so
+  eight more boards. A kind sets them or hands them on, and where they
+  are handed on through a run, of spaces or of a number, that is the
+  rook's ray again: one addition.
+- A byte after the first of a code point takes the kind of the first,
+  by the same ray. A mark is one more such byte, of the code point it
+  holds on to, and the gates need not know of marks. After a space or a
+  line end it holds on to nothing and has the number of a letter.
+- A line never breaks after a ZWJ: one board, moved one on.
+
+A break is then told by the kind, the kind before, and the eight bits
+before that, with no state anywhere: a chunk asks nothing of the chunk
+before but the last bit of each board. A chunk with a regional
+indicator, a jamo or a virama goes by the table, which starts from the
+state that the kind before and those bits make. Below AVX2 a table of
+64 kinds is four lookups of sixteen and the kernel is no faster than
+the table, so such a machine goes by the table; so does NEON, where
+this has not been timed.
+
 ### How fast
 
 Zen 5 (a Ryzen AI 5 340, whose AVX-512 is two halves of 256 bits), a
@@ -517,20 +551,24 @@ megabyte of each text, GB/s of its UTF-8, the bitmap made and its bits
 counted. `unicode-linebreak` is 0.1.5 and ICU4X 2.3 by rules alone;
 both are of an older Unicode and find a few places more or fewer, most
 of them after a slash before a digit, where the test file of Unicode 18
-breaks as `zwj` does.
+breaks as `zwj` does. The column of AVX2 is the same machine held to
+that level, and built for it (`-C target-cpu=x86-64-v3`): a build for
+Zen 4 or Zen 5 turns the gates of that kernel into registers of 512
+bits and halves it, which no machine pays, since one that such a build
+runs on goes by the first column.
 
-| text | zwj | zwj without AVX-512 | unicode-linebreak | ICU4X |
-|---|---|---|---|---|
-| English | 6.27 | 0.60 | 0.46 | 0.14 |
-| Russian | 4.22 | 0.65 | 0.58 | 0.20 |
-| Arabic | 4.29 | 0.64 | 0.55 | 0.18 |
-| Hindi | 3.98 | 0.75 | 0.73 | 0.24 |
-| Tamil | 3.95 | 0.76 | 0.69 | 0.23 |
-| Thai | 4.47 | 0.76 | 0.66 | 0.19 |
-| Chinese | 4.70 | 0.72 | 0.62 | 0.17 |
-| Japanese | 3.43 | 0.86 | 0.82 | 0.19 |
-| Korean | 4.72 | 0.78 | 0.75 | 0.19 |
-| Emoji test file | 1.10 | 0.60 | 0.48 | 0.15 |
+| text | zwj | zwj with AVX2 | zwj by the table | unicode-linebreak | ICU4X |
+|---|---|---|---|---|---|
+| English | 6.89 | 1.53 | 0.60 | 0.46 | 0.14 |
+| Russian | 4.22 | 1.11 | 0.65 | 0.58 | 0.20 |
+| Arabic | 4.29 | 1.14 | 0.64 | 0.55 | 0.18 |
+| Hindi | 3.98 | 1.14 | 0.75 | 0.73 | 0.24 |
+| Tamil | 3.95 | 1.13 | 0.76 | 0.69 | 0.23 |
+| Thai | 4.47 | 1.20 | 0.76 | 0.66 | 0.19 |
+| Chinese | 4.70 | 1.25 | 0.72 | 0.62 | 0.17 |
+| Japanese | 3.43 | 1.03 | 0.86 | 0.82 | 0.19 |
+| Korean | 4.72 | 1.26 | 0.78 | 0.75 | 0.19 |
+| Emoji test file | 1.10 | 0.93 | 0.60 | 0.48 | 0.15 |
 
 The emoji test file is flags and joiners, the kinds that go by the
 table. The kinds are told by the kernel the words tell their classes
@@ -811,8 +849,10 @@ kernel written on hakmem rather than on raw intrinsics, and hakmem's
 lanes of 64 bytes by NEON, so that the run of ASCII need not be
 written here by hand. Sentence
 breaks are the same kind of machine as the words and are not planned
-yet. Of the wraps: a kernel for a machine without AVX-512, where the
-table goes a code point a step; and a text shorter than three chunks,
-which goes by the table too. Of the words: a count that makes no bitmaps, the tokens
+yet. Of the wraps: the kernel of AVX2 timed on NEON, where a table of
+64 kinds is one instruction and the table still goes a code point a
+step; the program that writes its gates, which is not in the
+repository; and a text shorter than three chunks, which goes by the
+table. Of the words: a count that makes no bitmaps, the tokens
 from the last to the first, a bit for the pictographs, and the end of a
 text without AVX-512, which is still read a byte at a time.

@@ -18,6 +18,12 @@ fn differs(all: &[Sym], text: &str) -> Option<(usize, &'static str)> {
     let of: Vec<Sym> = text.chars().map(|c| all[c as usize]).collect();
     let want = breaks(&of);
     let (fast, slow) = (zwj::wraps(text), zwj::wraps_portable(text));
+    // The kernel over byte lanes, at every level the machine has: where no register is as wide as the level
+    // asks, the lanes are words, and a megabyte is long that way.
+    for level in hakmem::isa::available() {
+        if matches!(level, hakmem::isa::Level::Portable(_)) && text.len() > 50_000 { continue; }
+        if zwj::wraps_lanes(level, text).bits() != slow.bits() { return Some((0, "the lanes")); }
+    }
     for (n, (at, _)) in text.char_indices().enumerate().skip(1) {
         if slow.is_boundary(at) != (want[n] == 1) { return Some((n, "the table")); }
         if fast.is_boundary(at) != (want[n] == 1) { return Some((n, "the kernel")); }
@@ -57,6 +63,17 @@ fn the_test_file_breaks_as_it_says() {
                 for (n, (at, _)) in text.char_indices().enumerate().skip(1) {
                     assert!(wraps.is_boundary(before.len() + at) == want[n], "{way}, code point {n}: {line}");
                 }
+            }
+        }
+        // The lanes take whole chunks: the line after a long text, at a place of a chunk that goes around
+        // with the lines; and at every place for the widest level.
+        let levels: Vec<_> = hakmem::isa::available().collect();
+        let long = "The quick (brown) fox, 3.50 a-b.\n".repeat(40);
+        for (i, &level) in levels.iter().enumerate() {
+            let skips = if i + 1 == levels.len() { 0..64 } else { lines % 64..lines % 64 + 1 };
+            for skip in skips {
+                let whole = format!("{}{text} and then some more of a text, (so) that the lanes take it: 1,5.", &long[skip..]);
+                assert!(zwj::wraps_lanes(level, &whole).bits() == zwj::wraps_portable(&whole).bits(), "the lanes of {level:?}, {skip} bytes off: {line}");
             }
         }
         lines += 1;
@@ -106,6 +123,9 @@ fn the_corpus_breaks_as_the_rules_say() {
         for skip in 1..9 {
             let part = &text[text.ceil_char_boundary(skip)..text.floor_char_boundary(40_000)];
             assert!(zwj::wraps(part).bits() == zwj::wraps_portable(part).bits(), "{} from byte {skip}", f.display());
+            for level in hakmem::isa::available() {
+                assert!(zwj::wraps_lanes(level, part).bits() == zwj::wraps_portable(part).bits(), "{}, the lanes of {level:?} from byte {skip}", f.display());
+            }
         }
     }
 }
@@ -124,6 +144,43 @@ fn a_seam_between_chunks_does_not_show() {
                     (text[64], text[65], text[66]) = (if spaces & 2 != 0 { b' ' } else { c }, c, b);
                     let text = std::str::from_utf8(&text).unwrap();
                     assert!(zwj::wraps(text).bits() == zwj::wraps_portable(text).bits(), "{:?}", &text[58..70]);
+                    for level in hakmem::isa::available() {
+                        assert!(zwj::wraps_lanes(level, text).bits() == zwj::wraps_portable(text).bits(), "the lanes of {level:?}: {:?}", &text[58..70]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A code point that lies across two chunks is the table's, and the lanes take the second chunk from the
+/// byte after it: what is under that byte is of no kind the gates are made for, and nothing of it may show.
+/// Every kind across the seam, spaces or none after it, and every kind after those.
+#[test]
+fn a_chunk_taken_over_in_the_middle_breaks_as_the_table_says() {
+    let all = syms();
+    let (kind, list) = kinds(&all);
+    // Of every kind a code point of each length in bytes it has.
+    let mut pool: Vec<Vec<char>> = vec![Vec::new(); list.len()];
+    for c in (0..0x110000u32).filter_map(char::from_u32) {
+        let p = &mut pool[kind[c as usize] as usize];
+        if p.iter().all(|x| x.len_utf8() != c.len_utf8()) { p.push(c); }
+    }
+    let levels: Vec<_> = hakmem::isa::available().collect();
+    let mut text = String::new();
+    for &across in pool.iter().flatten().filter(|c| c.len_utf8() > 1) {
+        for &after in pool.iter().map(|p| &p[0]) {
+            for lead in 1..across.len_utf8() {
+                for spaces in 0..3 {
+                    text.clear();
+                    text.extend(std::iter::repeat_n('x', 128 - lead));
+                    text.push(across);
+                    text.extend(std::iter::repeat_n(' ', spaces));
+                    text.push(after);
+                    text.push_str(" and the rest of a text, as long as the lanes ask of one: two chunks, and a little more than that.");
+                    for &level in &levels {
+                        assert!(zwj::wraps_lanes(level, &text).bits() == zwj::wraps_portable(&text).bits(), "the lanes of {level:?}: {:?}, {spaces} spaces, {:?}", across, after);
+                    }
                 }
             }
         }
