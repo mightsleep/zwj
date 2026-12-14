@@ -26,6 +26,7 @@
 
 mod boards;
 mod gates;
+mod multi;
 
 use crate::classify::WRAPS;
 use crate::pieces::{FEW, Pieces};
@@ -60,7 +61,11 @@ pub fn wraps(text: &str) -> Wraps<'_> {
 #[doc(hidden)]
 pub fn wraps_portable(text: &str) -> Wraps<'_> {
     let mut bits = vec![0u64; text.len().div_ceil(64)];
-    walk(text.as_bytes(), &mut bits);
+    if text.len() >= multi::WORTH {
+        multi::fill(text.as_bytes(), &mut bits);
+    } else {
+        walk(text.as_bytes(), &mut bits);
+    }
     Wraps { pieces: Pieces::from_bits(text, bits) }
 }
 
@@ -75,6 +80,10 @@ fn fill(text: &str, bits: &mut [u64]) {
     }
     if text.len() >= boards::WORTH && let Some(level) = boards::level() {
         boards::fill(level, text.as_bytes(), bits);
+        return;
+    }
+    if text.len() >= multi::WORTH {
+        multi::fill(text.as_bytes(), bits);
         return;
     }
     walk(text.as_bytes(), bits);
