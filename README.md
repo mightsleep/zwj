@@ -456,16 +456,98 @@ A short text, ns a call on Zen 5: 23 for eight bytes of English, 27 for
   cycles a chunk slower: taking the bits out and putting them back costs
   more than the carries did.
 
+## Where a line may wrap
+
+```rust
+let wraps = zwj::wraps("Is it $3.50 (or so)? Well-known.\nYes");
+assert!(wraps.iter().eq(["Is ", "it ", "$3.50 ", "(or ", "so)? ", "Well-", "known.\n", "Yes"]));
+assert!(wraps.is_mandatory(33));
+```
+
+The line breaking of UAX #14, by its default rules, as the same bitmap:
+a bit at every byte a line may break before, and the pieces between
+them are what a line is filled with, each with the spaces after it.
+`is_mandatory` says of a place whether the line has to break there,
+which is after a line end and nowhere else. The rules have no
+dictionary: Thai, Lao and Khmer break where they have spaces.
+
+### How
+
+The rules look back past spaces and marks, and a few look two code
+points ahead. Read from the left they are a machine of 102 states, made
+from the rules as they are written and held to them: 62 kinds of code
+point, and a table of a state and a kind that says the next state and
+whether a line may break, with 30 cells where what follows has to be
+asked. Every machine can read a text by that table, a code point a step.
+
+The table has more in it than a table. Of its 62 kinds, 50 leave a
+state that is their own whatever came before. So the state before a
+code point is a lookup of its neighbour, and 64 code points are settled
+at once with nothing carried from one to the next. Three things stand
+in the way, and each has its trick.
+
+- The neighbour has to be the byte before. What the rules pass over, a
+  mark that holds on to what is before it and a space after a space, is
+  taken out with `vpcompressb`, and what is left of every chunk is put
+  right after what was left of the chunk before: one row of kinds, a
+  byte each, where the one before a thing is the byte before it,
+  whichever chunk it came from.
+- Nine kinds do not say their state alone: a space, a hyphen, the
+  closing brackets, the quotes, the comma and the slash. They ask eight
+  bits of the state before them, and the kind before says those too.
+  All but one bit, whether a number is on: a digit starts one, a comma
+  or a slash carries it on. That is a rook's ray up a file, the first
+  piece in the way ends it, and one addition finds it for 64 at once.
+- Whether a line breaks is a state and a kind, 102 by 62. As a matrix
+  of bits it is the OR of 19 rectangles, a set of states by a set of
+  kinds each (17 are the least there can be, found by a SAT solver; 19
+  is what a greedy search finds). With the five that mark the cells
+  that ask what follows, that is three bytes of bits by state, three by
+  kind, and an AND.
+
+A chunk with a kind that is seldom met, a regional indicator, a Hangul
+jamo, a ZWJ, a virama, goes by the table from the same state. In 16
+megabytes of each of nine Wikipedias that was 0.7 % of the chunks of
+Hindi and less elsewhere.
+
+### How fast
+
+Zen 5 (a Ryzen AI 5 340, whose AVX-512 is two halves of 256 bits), a
+megabyte of each text, GB/s of its UTF-8, the bitmap made and its bits
+counted. `unicode-linebreak` is 0.1.5 and ICU4X 2.3 by rules alone;
+both are of an older Unicode and find a few places more or fewer, most
+of them after a slash before a digit, where the test file of Unicode 18
+breaks as `zwj` does.
+
+| text | zwj | zwj without AVX-512 | unicode-linebreak | ICU4X |
+|---|---|---|---|---|
+| English | 5.86 | 0.60 | 0.46 | 0.14 |
+| Russian | 3.97 | 0.65 | 0.58 | 0.20 |
+| Arabic | 4.18 | 0.66 | 0.56 | 0.18 |
+| Hindi | 3.95 | 0.73 | 0.72 | 0.24 |
+| Tamil | 3.97 | 0.73 | 0.69 | 0.23 |
+| Thai | 4.53 | 0.71 | 0.66 | 0.19 |
+| Chinese | 4.59 | 0.71 | 0.62 | 0.17 |
+| Japanese | 3.47 | 0.80 | 0.82 | 0.19 |
+| Korean | 4.56 | 0.77 | 0.75 | 0.19 |
+| Emoji test file | 1.11 | 0.60 | 0.48 | 0.15 |
+
+The emoji test file is flags and joiners, the kinds that go by the
+table. Japanese is held back by telling the kinds, which is more than
+half of its time: kana and ideographs change row at every other code
+point.
+
 ## Running it
 
 ```sh
 nix develop                         # the toolchain, cargo-nextest, cargo-fuzz, and on x86-64 a cross linker and qemu
 ./fetch-ucd.sh                      # UCD files into ucd/, not kept in the tree
 ./fetch-corpus.sh                   # the texts into corpus/, not kept in the tree either
-cargo run --release --example tables      # src/tables.bin, which the library is built with
+cargo run --release --example tables      # the tables in src/*.bin, which the library is built with
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
 LIBS=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --example pipeline -- corpus/*.txt
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench -- corpus/*.txt    # the tables above
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example wraps -- corpus/*.txt    # the wraps beside two crates
 cargo fuzz run clusters           # any bytes, every way the library has against unicode-segmentation
 cargo fuzz run pieces             # every question of the pieces, lines and clusters of a part
 cargo nextest run --target aarch64-unknown-linux-gnu   # the tests of the other architecture, under qemu
@@ -727,7 +809,10 @@ the kernel's filter asked first. The
 kernel written on hakmem rather than on raw intrinsics, and hakmem's
 lanes of 64 bytes by NEON, so that the run of ASCII need not be
 written here by hand. Sentence
-and line breaks are the same kind of machine as the words and are not
-planned yet. Of the words: a count that makes no bitmaps, the tokens
+breaks are the same kind of machine as the words and are not planned
+yet. Of the wraps: a kernel for a machine without AVX-512, where the
+table goes a code point a step; the kinds told by the classifier the
+words have, of which the kernel has a copy of its own; and a text
+shorter than three chunks, which goes by the table too. Of the words: a count that makes no bitmaps, the tokens
 from the last to the first, a bit for the pictographs, and the end of a
 text without AVX-512, which is still read a byte at a time.

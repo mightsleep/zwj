@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 hakmem = { version = "0.4", path = "../hakmem", default-features = false }
 
-# The oracle of the tests, and the incumbents `examples/pipeline.rs` is timed against.
+# The oracle of the tests, and the incumbents the examples are timed against.
 [dev-dependencies]
 unicode-segmentation = "1.14.0"
 xutf = "2.4.1"
@@ -17,6 +17,7 @@ fast-grapheme-segmenter = "0.1.1"
 finl_unicode = "1.5.0"
 icu_segmenter = "2.3.0"
 bstr = "1.13.1"
+unicode-linebreak = "0.1.5"
 
 # The oracle runs a few hundred megabytes through the scalar machine.
 [profile.test]

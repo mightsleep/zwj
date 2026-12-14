@@ -11,6 +11,9 @@ pub const BYTES: &[u8] = include_bytes!("tables.bin");
 /// The classes of the word boundaries, as the example `tables` wrote them: `ucd::word_table_bytes`.
 pub const WORDS: &[u8] = include_bytes!("words.bin");
 
+/// The tables of the line breaking, as the example `tables` wrote them: `uax14::table_bytes`.
+pub const WRAPS: &[u8] = include_bytes!("wraps.bin");
+
 pub fn load() -> Tables { Tables::from_bytes(BYTES) }
 
 impl Tables {
