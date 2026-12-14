@@ -43,13 +43,6 @@ fn main() {
     table("The words", &files, ways);
 
     let mut ways: Vec<Way> = vec![
-        ("the machine's way".into(), Box::new(|t| zwj::wraps(t).len())),
-        ("with no vectors".into(), Box::new(|t| zwj::wraps_portable(t).len())),
-    ];
-    ways.extend(over(|l, t| zwj::wraps_lanes(l, t).len()));
-    table("The wraps", &files, ways);
-
-    let mut ways: Vec<Way> = vec![
         ("the machine's way".into(), Box::new(|t| zwj::utf8::valid(t.as_bytes()) as usize)),
         ("std".into(), Box::new(|t| core::str::from_utf8(t.as_bytes()).is_ok() as usize)),
     ];

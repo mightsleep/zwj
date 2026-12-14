@@ -22,10 +22,8 @@
 //! A chunk with a kind seldom met, a regional indicator, a Hangul jamo, a ZWJ, a virama, goes by the
 //! table one code point at a time, from the same state.
 //!
-//! A machine with AVX2 and no AVX-512 goes another way, with no state and nothing taken out: `boards`.
+//! Without AVX-512, five streams walk the text in parallel from self-synchronizing boundaries: `multi`.
 
-mod boards;
-mod gates;
 mod multi;
 
 use crate::classify::WRAPS;
@@ -79,23 +77,11 @@ fn fill(text: &str, bits: &mut [u64]) -> usize {
         if let Some(first) = bits.first_mut() && *first & 1 == 0 { *first |= 1; len += 1; }
         return len;
     }
-    if text.len() >= boards::WORTH && let Some(level) = boards::level() {
-        return boards::fill(level, text.as_bytes(), bits);
-    }
     if text.len() >= multi::WORTH {
         multi::fill(text.as_bytes(), bits);
         return hakmem::Words::count_ones(bits);
     }
     walk(text.as_bytes(), bits)
-}
-
-/// [`wraps`] by the kernel over byte lanes at a level, for the tests: a machine with AVX-512 does not go
-/// this way, and one below AVX2 goes by the table.
-#[doc(hidden)]
-pub fn wraps_lanes(level: hakmem::isa::Level, text: &str) -> Wraps<'_> {
-    let mut bits = vec![0u64; text.len().div_ceil(64)];
-    let len = boards::fill(level, text.as_bytes(), &mut bits);
-    Wraps { pieces: Pieces::from_bits_len(text, bits, len) }
 }
 
 /// A text and where a line may wrap in it: the pieces between the places, all of the text. It is read
@@ -565,53 +551,5 @@ mod wide {
                 first += many_chunks;
             }
             total
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The gates are written by a program from the tables, and this holds them to the tables: every state,
-    /// reached by the shortest row of kinds that leads to it, then every two kinds, at eight places of a
-    /// chunk. The table says what the second of the two breaks as.
-    #[test]
-    fn the_gates_answer_as_the_table() {
-        let states = T.next.len() / 64;
-        let mut of = [None; 62];
-        for c in (0..0x30000u32).chain(0xE0000..0xE0200).filter_map(char::from_u32) {
-            let mut b = [0u8; 4];
-            let k = kind_at(c.encode_utf8(&mut b).as_bytes(), 0).0 as usize;
-            if of[k].is_none() { of[k] = Some(c); }
-        }
-        let of = of.map(|c: Option<char>| c.unwrap());
-        let mut path: Vec<Option<String>> = vec![None; states];
-        path[T.start as usize] = Some(String::new());
-        let mut queue = std::collections::VecDeque::from([T.start as usize]);
-        while let Some(s0) = queue.pop_front() {
-            for k in 0..62 {
-                let s1 = T.trans(s0, k) & 0xFF;
-                if path[s1].is_none() { path[s1] = Some(format!("{}{}", path[s0].as_ref().unwrap(), of[k])); queue.push_back(s1); }
-            }
-        }
-        // The widest level the machine has: the gates are words of 64 bits at every level.
-        let level = hakmem::isa::available().last().unwrap();
-        let pad = "The quick (brown) fox, 3.50 a-b. And on, and on it goes, for a chunk and more of it.\n".repeat(2);
-        let mut text = String::new();
-        let (mut by_table, mut by_lanes) = (Vec::new(), Vec::new());
-        for lead in path.iter().map(|p| p.as_ref().expect("a state no text leads to")) {
-            for before in of { for kind in of { for place in 0..8 {
-                text.clear();
-                text.extend([&pad[place * 9..], lead, before.encode_utf8(&mut [0; 4]), kind.encode_utf8(&mut [0; 4]), " tail of the text, long enough for one more chunk of the lanes, 12.5 (or so), and so on."]);
-                let n = text.len().div_ceil(64);
-                by_table.clear();
-                by_table.resize(n, 0);
-                by_lanes.clear();
-                by_lanes.resize(n, 0);
-                walk(text.as_bytes(), &mut by_table);
-                boards::fill(level, text.as_bytes(), &mut by_lanes);
-                assert!(by_table == by_lanes, "after {lead:?}: {before:?} {kind:?}, place {place}");
-            } } }
-        }
     }
 }

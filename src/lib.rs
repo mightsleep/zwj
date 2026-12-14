@@ -66,7 +66,7 @@ pub use words::{Room, TokenRanges, Tokens, Words, words, words_in};
 pub use words::{words_lanes, words_portable};
 pub use wraps::{Wraps, wraps};
 #[doc(hidden)]
-pub use wraps::{wraps_lanes, wraps_portable};
+pub use wraps::wraps_portable;
 
 /// The version of Unicode the tables are of.
 pub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);
