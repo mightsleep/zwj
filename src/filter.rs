@@ -13,9 +13,7 @@ pub const BYTES: &[u8; 448] = include_bytes!("filter.bin");
 /// the others of its slot stretches the interval over all between them: the Arabic digits and the Arabic
 /// comma, which a text of Kurdish or Persian is full of, for the sake of U+0670 and of U+0600 to U+0605.
 /// Found by the example `boxes`, which says what each is worth. Asked where the filter stops and nowhere
-/// else, and with NEON not at all: there a compare in every step cost a text of Korean a seventh of its
-/// speed, and one where the filter stops a quarter, on a Neoverse-N2, which has as many registers as the
-/// tables fill.
+/// else (on both AVX2 and NEON, inside the out-of-line stage-2 table check once a slot interval hits).
 pub const TOLD: [(u8, [u8; 2], [u8; 2]); 2] = [(0xD8, [0x80, 0x85], [0x90, 0x9A]), (0xD9, [0xB0, 0xB0], [0x8B, 0x9F])];
 
 /// Whether a code point of two bytes is one the rules look at, where its lead is one of [`TOLD`].
