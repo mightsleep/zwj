@@ -49,7 +49,7 @@ const STOPS: usize = 2;
 pub struct Segmenter {
     t: Tables,
     #[cfg(target_arch = "x86_64")]
-    k: crate::kernel::Tables,
+    k: Option<crate::kernel::Tables>,
     /// Per class id: the state after a code point of the class is one,
     /// whatever the state before it.
     resets: Vec<bool>,
@@ -102,11 +102,14 @@ fn reach(names: &[String]) -> (Vec<Sym>, Vec<crate::ucd::St>) {
     (syms, states)
 }
 
-/// The classes that forget: worked out from the machine, over every state
-/// it can be in, not written down.
-fn resets(names: &[String]) -> Vec<bool> {
+/// The classes that forget and the rule machine, built in one pass over the reachable states.
+fn machine_and_resets(names: &[String]) -> (Vec<bool>, Machine) {
     let (syms, states) = reach(names);
-    syms.iter().map(|&x| states.iter().all(|&s| step(s, x) == step(START, x))).collect()
+    assert!(states.len() <= 128);
+    let resets = syms.iter().map(|&x| states.iter().all(|&s| step(s, x) == step(START, x))).collect();
+    let at = |s| states.iter().position(|&x| x == s).unwrap() as u8;
+    let next = states.iter().flat_map(|&s| syms.iter().map(move |&x| (s, x))).map(|(s, x)| at(step(s, x)) | (brk(s, x) as u8) << 7).collect();
+    (resets, Machine { classes: syms.len(), next })
 }
 
 /// The machine of the rules as a table: for a state and a class, the state
@@ -116,16 +119,6 @@ fn resets(names: &[String]) -> Vec<bool> {
 struct Machine {
     classes: usize,
     next: Vec<u8>,
-}
-
-impl Machine {
-    fn new(names: &[String]) -> Machine {
-        let (syms, states) = reach(names);
-        assert!(states.len() <= 128);
-        let at = |s| states.iter().position(|&x| x == s).unwrap() as u8;
-        let next = states.iter().flat_map(|&s| syms.iter().map(move |&x| (s, x))).map(|(s, x)| at(step(s, x)) | (brk(s, x) as u8) << 7).collect();
-        Machine { classes: syms.len(), next }
-    }
 }
 
 /// How many bytes at the start of `bytes` are ASCII with no CR among them, as far as whole blocks of 64 tell:
@@ -227,7 +220,7 @@ fn filter() -> bool {
 impl Segmenter {
     /// A segmenter for the machine it is made on. With AVX-512 (VBMI and BITALG) and BMI2 the kernel passes
     /// the text; without them the rules go as a table, eight bytes a step where the text lets them. The
-    /// answers are the same. Its tables take some twenty milliseconds to make: make one and keep it, or ask
+    /// answers are the same. Its tables take a fraction of a millisecond to make: make one and keep it, or ask
     /// [`clusters`](fn@crate::clusters), which keeps one for all.
     pub fn new() -> Segmenter {
         Segmenter::with(crate::classify::load())
@@ -237,10 +230,11 @@ impl Segmenter {
     /// of the UCD.
     #[doc(hidden)]
     pub fn with(t: Tables) -> Segmenter {
-        let (resets, machine) = (resets(&t.names), Machine::new(&t.names));
+        let (resets, machine) = machine_and_resets(&t.names);
+        let wide = wide();
         Segmenter {
             #[cfg(target_arch = "x86_64")]
-            k: crate::kernel::Tables::from_classes(&t),
+            k: wide.then(|| crate::kernel::Tables::from_classes(&t)),
             #[cfg(target_arch = "x86_64")]
             kept: Mutex::new(Bufs::default()),
             t,
@@ -249,7 +243,7 @@ impl Segmenter {
             short: FEW,
             table: TABLE,
             machine,
-            wide: wide(),
+            wide,
             filter: filter(),
             soft: std::sync::OnceLock::new(),
         }
@@ -323,34 +317,124 @@ impl Segmenter {
         // Black magic, as for a rook: the bits of a code point that its kind can hang on, the lead and the low six
         // of the two bytes after it, are kept and the rest made ones; one multiplication by a number of the lead
         // and a shift bring them to an index, and one read gives the kind.
-        let keys = |l: usize| -> Vec<(u64, u8)> {
-            let mut v = Vec::with_capacity(4096);
-            for c1 in 0..64usize {
-                for c2 in 0..64usize {
-                    let k = match l {
-                        0..0x80 => of(l),
-                        0x80..0xC0 => OK,
-                        0xC0 | 0xC1 => ANY,
-                        0xC2..0xE0 => of((l & 0x1F) << 6 | c1),
-                        0xE0..0xF0 => { let cp = (l & 0xF) << 12 | c1 << 6 | c2; if cp < 0x800 || (0xD800..0xE000).contains(&cp) { ANY } else { of(cp) } }
-                        // Of four bytes: the kind of the 64 code points that the three bytes are of, if they are of one.
-                        // A pictograph is soft, so its block mostly is; a block with the tones of skin or the flags is not.
-                        0xF0..0xF5 => {
-                            let cp = (l & 7) << 18 | c1 << 12 | c2 << 6;
-                            if !(0x10000..0x110000).contains(&cp) { ANY } else if (1..64).all(|c3| of(cp | c3) == of(cp)) { of(cp) } else { 0 }
+        // Fast path: fill the 64 KiB table directly from `MAGIC` and the deduplicated 64-cp rows without
+        // materializing a million `(key, kind)` pairs. Falls back to `search` only if UCD tables moved.
+        let fill_with_magic = || -> Option<Box<[u8; 1 << MB]>> {
+            let row_kind: Vec<[u8; 64]> = self.t.rows.iter().map(|r| core::array::from_fn(|i| kind[r[i] as usize])).collect();
+            let row_uniform: Vec<Option<u8>> = row_kind.iter().map(|r| r.iter().all(|&x| x == r[0]).then_some(r[0])).collect();
+            let mut table = vec![EMPTY; 1 << MB];
+            let put = |table: &mut [u8], i: usize, k: u8| -> bool {
+                let slot = &mut table[i];
+                if *slot != EMPTY && *slot != k { return false; }
+                *slot = k;
+                true
+            };
+            for l in 0..256usize {
+                let m = MAGIC[l];
+                let base_l = l as u64 | !MASK;
+                match l {
+                    0..0xC0 => {
+                        let k = if l < 0x80 { of(l) } else { OK };
+                        if m == 0 {
+                            if !put(&mut table, 0, k) { return None; }
+                        } else if m == 1 {
+                            if !put(&mut table, (!MASK >> (64 - MB)) as usize, k) { return None; }
+                        } else {
+                            for c1 in 0..64u64 {
+                                for c2 in 0..64u64 {
+                                    let idx = ((base_l | c1 << 8 | c2 << 16).wrapping_mul(m) >> (64 - MB)) as usize;
+                                    if !put(&mut table, idx, k) { return None; }
+                                }
+                            }
                         }
-                        _ => ANY,
-                    };
-                    if k != ANY { v.push((l as u64 | (c1 as u64) << 8 | (c2 as u64) << 16 | !MASK, k)); }
+                    }
+                    0xC2..0xE0 => {
+                        let r = self.t.block_row[l & 0x1F] as usize;
+                        if m == 0 {
+                            if let Some(k) = row_uniform[r] {
+                                if !put(&mut table, 0, k) { return None; }
+                            } else {
+                                for &k in &row_kind[r] { if !put(&mut table, 0, k) { return None; } }
+                            }
+                        } else if m & 0x0000_FFFF_FFFF_FFFF == 0 {
+                            for c1 in 0..64usize {
+                                let idx = ((base_l | (c1 as u64) << 8).wrapping_mul(m) >> (64 - MB)) as usize;
+                                if !put(&mut table, idx, row_kind[r][c1]) { return None; }
+                            }
+                        } else {
+                            for c1 in 0..64usize {
+                                let k = row_kind[r][c1];
+                                let base = base_l | (c1 as u64) << 8;
+                                for c2 in 0..64u64 {
+                                    let idx = ((base | c2 << 16).wrapping_mul(m) >> (64 - MB)) as usize;
+                                    if !put(&mut table, idx, k) { return None; }
+                                }
+                            }
+                        }
+                    }
+                    0xE0..0xF0 => {
+                        for c1 in 0..64usize {
+                            let blk = ((l & 0xF) << 6) | c1;
+                            if blk < 0x20 || (0x360..0x380).contains(&blk) { continue; }
+                            let r = self.t.block_row[blk] as usize;
+                            if m == 0 {
+                                if let Some(k) = row_uniform[r] {
+                                    if !put(&mut table, 0, k) { return None; }
+                                } else {
+                                    for &k in &row_kind[r] { if !put(&mut table, 0, k) { return None; } }
+                                }
+                            } else {
+                                let base = base_l | (c1 as u64) << 8;
+                                let rk = &row_kind[r];
+                                for c2 in 0..64usize {
+                                    let idx = ((base | (c2 as u64) << 16).wrapping_mul(m) >> (64 - MB)) as usize;
+                                    if !put(&mut table, idx, rk[c2]) { return None; }
+                                }
+                            }
+                        }
+                    }
+                    0xF0..0xF5 => {
+                        for c1 in 0..64usize {
+                            for c2 in 0..64usize {
+                                let blk = ((l & 7) << 12) | (c1 << 6) | c2;
+                                if !(0x400..0x4400).contains(&blk) { continue; }
+                                let k = row_uniform[self.t.block_row[blk] as usize].unwrap_or(0);
+                                let idx = if m == 0 { 0 } else { ((base_l | (c1 as u64) << 8 | (c2 as u64) << 16).wrapping_mul(m) >> (64 - MB)) as usize };
+                                if !put(&mut table, idx, k) { return None; }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            v
+            for k in &mut table { if *k == EMPTY { *k = 0; } }
+            Some(table.into_boxed_slice().try_into().unwrap())
         };
-        let leads: Vec<Vec<(u64, u8)>> = (0..256).map(keys).collect();
-        // The numbers as they were looked for once; looked for again only where the tables have moved under them.
-        let (magic, table) = match place(&leads, &MAGIC) {
+        let (magic, table) = match fill_with_magic() {
             Some(table) => (Box::new(MAGIC), table),
             None => {
+                let keys = |l: usize| -> Vec<(u64, u8)> {
+                    let mut v = Vec::with_capacity(4096);
+                    for c1 in 0..64usize {
+                        for c2 in 0..64usize {
+                            let k = match l {
+                                0..0x80 => of(l),
+                                0x80..0xC0 => OK,
+                                0xC0 | 0xC1 => ANY,
+                                0xC2..0xE0 => of((l & 0x1F) << 6 | c1),
+                                0xE0..0xF0 => { let cp = (l & 0xF) << 12 | c1 << 6 | c2; if cp < 0x800 || (0xD800..0xE000).contains(&cp) { ANY } else { of(cp) } }
+                                0xF0..0xF5 => {
+                                    let cp = (l & 7) << 18 | c1 << 12 | c2 << 6;
+                                    if !(0x10000..0x110000).contains(&cp) { ANY } else if (1..64).all(|c3| of(cp | c3) == of(cp)) { of(cp) } else { 0 }
+                                }
+                                _ => ANY,
+                            };
+                            if k != ANY { v.push((l as u64 | (c1 as u64) << 8 | (c2 as u64) << 16 | !MASK, k)); }
+                        }
+                    }
+                    v
+                };
+                let leads: Vec<Vec<(u64, u8)>> = (0..256).map(keys).collect();
                 let magic = search(&leads);
                 if std::env::var_os("ZWJ_MAGIC").is_some() { eprintln!("const MAGIC: [u64; 256] = {magic:#x?};"); }
                 let table = place(&leads, &magic).unwrap();
@@ -592,7 +676,8 @@ impl Segmenter {
             // The filter alone, where it lets the text through: no copy and nothing made for a pass.
             // SAFETY, here and below: `with` saw the features the kernel is compiled for, which is what
             // `wide` says.
-            if let Some((fours, stop, stops)) = unsafe { crate::kernel::calm(&self.k, bytes, STOPS, &mut bits) } {
+            let k = self.k.as_ref().unwrap();
+            if let Some((fours, stop, stops)) = unsafe { crate::kernel::calm(k, bytes, STOPS, &mut bits) } {
                 // Or where it has a few code points of four bytes, an emoji or a flag or two in a line of
                 // text: those send a chunk the kernel's slow way, and the table has little to do.
                 if bytes.len() < self.table || self.table > 0 && ((1..=FOURS).contains(&fours) || stops <= STOPS) {
@@ -602,7 +687,7 @@ impl Segmenter {
                 }
                 let mut buf = [0u8; BEFORE + FEW + AFTER];
                 buf[BEFORE..BEFORE + bytes.len()].copy_from_slice(bytes);
-                unsafe { crate::kernel::kernel(&self.k, &buf, BEFORE, chunks, &mut bits) };
+                unsafe { crate::kernel::kernel(k, &buf, BEFORE, chunks, &mut bits) };
             }
             // The last chunk was read to its end, past the text.
             if bytes.len() % 64 != 0 { bits[chunks - 1] &= (1 << (bytes.len() % 64)) - 1; }
@@ -691,7 +776,7 @@ impl Segmenter {
     fn pass(&self, text: &str, buf: &[u8], b: &mut Bufs) -> usize {
         assert!(self.wide);
         // SAFETY: `with` saw the features the passes are compiled for, which is what `wide` says.
-        unsafe { direct_on(&self.k, text, buf, b) }
+        unsafe { direct_on(self.k.as_ref().unwrap(), text, buf, b) }
     }
 
     /// A bit at every byte of `text` where a cluster starts, from a copy of it, and how many there are.
@@ -746,7 +831,7 @@ impl Segmenter {
         // word of `bits[..words]`.
         let mut count = unsafe {
             let n = crate::kernel::kernel_shifted(
-                &self.k,
+                self.k.as_ref().unwrap(),
                 &bytes[e - BEFORE..until + AFTER],
                 BEFORE,
                 mid_len,

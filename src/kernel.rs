@@ -71,22 +71,53 @@ pub struct Tables {
 
 /// An offset for every key's lead so that no two keys share a slot of 128: `(lead, mid)` goes to
 /// `(mid + offset[lead]) % 128`. Greedy, the leads with most keys first, the rest in an order that a
-/// seed shuffles until one fits.
+/// seed shuffles until one fits. Uses a 128-bit occupancy mask so each offset test is one rotate and AND.
 fn fit<L: Copy + Ord>(by: &BTreeMap<L, Vec<u8>>) -> (BTreeMap<L, u8>, [Option<(L, u8)>; 128]) {
+    let entries: Vec<(L, &[u8], u128)> = by
+        .iter()
+        .map(|(&l, ms)| {
+            let mask = ms.iter().fold(0u128, |acc, &m| acc | (1u128 << (m as u32 & 127)));
+            (l, ms.as_slice(), mask)
+        })
+        .collect();
+    let mut order: Vec<(usize, u64, L, usize)> = Vec::with_capacity(entries.len());
+    let mut picked: Vec<(usize, u8)> = Vec::with_capacity(entries.len());
     for seed in 1..20000u64 {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut rnd = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
-        let mut order: Vec<(usize, u64, L)> = by.iter().map(|(&l, m)| (usize::MAX - m.len(), rnd(), l)).collect();
-        order.sort();
-        let (mut used, mut off) = ([None; 128], BTreeMap::new());
-        let all = order.iter().all(|&(_, _, l)| {
+        order.clear();
+        for (idx, &(l, ms, _)) in entries.iter().enumerate() {
+            order.push((usize::MAX - ms.len(), rnd(), l, idx));
+        }
+        order.sort_unstable();
+        let mut used = 0u128;
+        picked.clear();
+        let mut ok = true;
+        for &(_, _, _, idx) in &order {
+            let mask = entries[idx].2;
             let first = (rnd() % 128) as u8;
-            (0..128u8).map(|d| (first + d) % 128).find(|&d| by[&l].iter().all(|&m| used[((m as usize) + d as usize) % 128].is_none())).map(|d| {
-                for &m in &by[&l] { used[(m as usize + d as usize) % 128] = Some((l, m)); }
+            let mut found = None;
+            for step in 0..128u8 {
+                let d = (first + step) & 127;
+                let shifted = mask.rotate_left(d as u32);
+                if used & shifted == 0 {
+                    used |= shifted;
+                    found = Some(d);
+                    break;
+                }
+            }
+            let Some(d) = found else { ok = false; break };
+            picked.push((idx, d));
+        }
+        if ok {
+            let (mut slots, mut off) = ([None; 128], BTreeMap::new());
+            for &(idx, d) in &picked {
+                let (l, ms, _) = entries[idx];
                 off.insert(l, d);
-            }).is_some()
-        });
-        if all { return (off, used); }
+                for &m in ms { slots[(m as usize + d as usize) & 127] = Some((l, m)); }
+            }
+            return (off, slots);
+        }
     }
     panic!("the keys do not fit 128 slots");
 }
@@ -97,14 +128,184 @@ impl Tables {
         [&self.g[..], &self.v, &self.lo, &self.len].concat()
     }
 
-    /// From the tables of the classifier, which know every code point's class by name.
+    /// From the tables of the classifier, which know every code point's class by name and deduplicate
+    /// 64-code-point blocks into ~100 rows. Builds directly from the rows without unpacking all 1.1M
+    /// code points.
     pub fn from_classes(t: &crate::classify::Tables) -> Tables {
         let syms: Vec<Sym> = t.names.iter().map(|line| {
             let f: Vec<&str> = line.split(' ').collect();
             Sym { gcb: crate::ucd::intern(f[0], &crate::ucd::GCBS), pict: f[1] == "1", incb: crate::ucd::intern(f[2], &crate::ucd::INCBS) }
         }).collect();
-        let p: Vec<Sym> = (0..0x110000).map(|c| syms[t.rows[t.block_row[c >> 6] as usize][c & 63] as usize]).collect();
-        Tables::new(&p)
+        let sym_kinds = |s: &Sym| {
+            let mut k = 0u8;
+            if matches!(s.gcb, "Prepend" | "L" | "V" | "T" | "Regional_Indicator" | "ZWJ") { k |= GATE; }
+            if matches!(s.gcb, "Control" | "Prepend") { k |= CTRL; }
+            if s.gcb == "Extend" { k |= GEXT; }
+            if matches!(s.gcb, "Extend" | "SpacingMark" | "ZWJ") { k |= STICK; }
+            if s.incb == "Linker" { k |= LNK; }
+            if s.incb == "Consonant" { k |= CONS; }
+            if s.incb == "Extend" { k |= IEXT; }
+            k
+        };
+        let c_kinds: Vec<u8> = syms.iter().map(sym_kinds).collect();
+        let c_stop: Vec<bool> = syms.iter().map(|s| matches!(s.gcb, "Extend" | "SpacingMark" | "ZWJ" | "Prepend" | "L" | "V" | "T" | "Regional_Indicator")).collect();
+        let c_gext: Vec<bool> = syms.iter().map(|s| s.gcb == "Extend").collect();
+        let c_pict: Vec<bool> = syms.iter().map(|s| s.pict).collect();
+        let c_ctrl: Vec<bool> = syms.iter().map(|s| s.gcb == "Control").collect();
+
+        // Precompute per deduplicated 64-code-point row (~100 rows instead of 1,114,112 code points).
+        let nr = t.rows.len();
+        let mut row_kinds = vec![[0u8; 64]; nr];
+        let mut row_has_kinds = vec![false; nr];
+        let mut row_all_ctrl = vec![false; nr];
+        let mut row_stops = vec![0u64; nr];
+        let mut row_gext = vec![0u64; nr];
+        let mut row_pict = vec![0u64; nr];
+        let mut row_ctrl = vec![0u64; nr];
+        for (r, row) in t.rows.iter().enumerate() {
+            let (mut any, mut all_c) = (false, true);
+            let (mut st, mut ge, mut pi, mut ct) = (0u64, 0u64, 0u64, 0u64);
+            for (x, &cid) in row.iter().enumerate() {
+                let id = cid as usize;
+                let k = c_kinds[id];
+                row_kinds[r][x] = k;
+                any |= k != 0;
+                all_c &= k == CTRL;
+                if c_stop[id] { st |= 1u64 << x; }
+                if c_gext[id] { ge |= 1u64 << x; }
+                if c_pict[id] { pi |= 1u64 << x; }
+                if c_ctrl[id] { ct |= 1u64 << x; }
+            }
+            row_has_kinds[r] = any;
+            row_all_ctrl[r] = all_c;
+            row_stops[r] = st;
+            row_gext[r] = ge;
+            row_pict[r] = pi;
+            row_ctrl[r] = ct;
+        }
+
+        let key = |c: usize| if c < 0x800 { ((0xC0 | c >> 6) as u8, 0u8) } else if c < 0x10000 { ((0xE0 | c >> 12) as u8, (c >> 6 & 63) as u8) } else { ((0xF0 | c >> 18) as u8, (c >> 12 & 63) as u8) };
+        let mut rows: BTreeMap<(u8, u8), [u8; 64]> = BTreeMap::new();
+        let mut rows2: BTreeMap<((u8, u8), u8), [u8; 64]> = BTreeMap::new();
+        let mut pure: Vec<((u8, u8), u8)> = Vec::new();
+        let mut sets: BTreeMap<(u8, u8), u64> = BTreeMap::new();
+        let mut cp_gext = vec![0u8; 0x110000 / 8 + 1];
+        let mut cp_pict = vec![0u8; 0x110000 / 8 + 1];
+        let mut cp_ctrl = vec![0u8; 0x110000 / 8 + 1];
+
+        for block in 0..2usize {
+            let r = t.block_row[block] as usize;
+            if row_gext[r] != 0 { cp_gext[8 * block..8 * block + 8].copy_from_slice(&row_gext[r].to_le_bytes()); }
+            if row_pict[r] != 0 { cp_pict[8 * block..8 * block + 8].copy_from_slice(&row_pict[r].to_le_bytes()); }
+        }
+        for block in 2..t.block_row.len() {
+            let r = t.block_row[block] as usize;
+            if row_has_kinds[r] {
+                let k = key(block << 6);
+                if block < 1024 {
+                    rows.insert(k, row_kinds[r]);
+                } else if k.0 >= 0xF1 && row_all_ctrl[r] {
+                    pure.push((k, (block & 63) as u8));
+                } else {
+                    rows2.insert((k, (block & 63) as u8), row_kinds[r]);
+                }
+            }
+            if row_stops[r] != 0 {
+                let k = key(block << 6);
+                if block < 1024 {
+                    *sets.entry(k).or_insert(0) |= row_stops[r];
+                } else {
+                    *sets.entry(k).or_insert(0) |= 1u64 << (block & 63);
+                }
+            }
+            if row_gext[r] != 0 { cp_gext[8 * block..8 * block + 8].copy_from_slice(&row_gext[r].to_le_bytes()); }
+            if row_pict[r] != 0 { cp_pict[8 * block..8 * block + 8].copy_from_slice(&row_pict[r].to_le_bytes()); }
+            if row_ctrl[r] != 0 { cp_ctrl[8 * block..8 * block + 8].copy_from_slice(&row_ctrl[r].to_le_bytes()); }
+        }
+
+        for &(k, _) in rows2.keys() { rows.entry(k).or_insert([0; 64]); }
+        let mut by: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+        for &(l, m) in rows.keys() { by.entry(l).or_default().push(m); }
+        let (off, used) = fit(&by);
+        let (mut g, mut v, mut props) = ([0u8; 64], [0xFFu8; 128], vec![[0u8; 64]; 256]);
+        for (&l, &d) in &off { g[(l & 63) as usize] = d; }
+        let slot = |k: (u8, u8)| (k.1 as usize + off[&k.0] as usize) % 128;
+        for (s, u) in used.iter().enumerate() { if let Some(k) = *u { v[s] = k.0; props[s] = rows[&k]; } }
+
+        let mut by2: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+        for &(k, m) in rows2.keys() { by2.entry(slot(k) as u8).or_default().push(m); }
+        let (off2, used2) = fit(&by2);
+        let mut h = [0u8; 128];
+        for (&s, &d) in &off2 { h[s as usize] = d; }
+        for (s2, u) in used2.iter().enumerate() {
+            if let Some((s, m)) = *u { props[128 + s2] = rows2[&(used[s as usize].unwrap(), m)]; }
+        }
+        for &(k, m) in rows2.keys() { props[slot(k)][m as usize] = GATE | DEEP; }
+        for &(k, m) in &pure { assert!(rows.contains_key(&k), "a page of controls and nothing else"); props[slot(k)][m as usize] = CTRL; }
+
+        let page = (0xF0u8, 0x1Fu8);
+        let mine: Vec<u8> = rows2.keys().filter(|k| k.0 == page).map(|k| k.1).collect();
+        assert_eq!(mine, [0x07, 0x0F], "the blocks of U+1Fxxx that have rows");
+        for m in mine { props[slot(page)][m as usize] = GATE; }
+        let at = |c: usize| props[slot(key(c))][c & 63];
+        let (zwj, vs) = (at(0x200D), at(0xFE0F));
+
+        let (mut lo, mut len) = ([0u8; 128], [0u8; 128]);
+        for (&k, &mask) in &sets {
+            let mut xs = [0u8; 64];
+            let mut n = 0usize;
+            let mut left = mask;
+            while left != 0 {
+                xs[n] = left.trailing_zeros() as u8;
+                n += 1;
+                left &= left - 1;
+            }
+            let gap = (0..n).max_by_key(|&i| (xs[(i + 1) % n] + 64 - xs[i]) % 64).unwrap();
+            let (first, span) = (xs[(gap + 1) % n], (xs[gap] + 64 - xs[(gap + 1) % n]) % 64);
+            let s = slot(k);
+            assert_eq!(v[s], k.0);
+            lo[s] = 0x80 | first;
+            len[s] = if first + span < 64 { span } else { span + 192 };
+        }
+
+        let mut blocks = [0u64; 128];
+        for m in 0..64 {
+            blocks[m] = row_pict[t.block_row[(0x2000 >> 6) + m] as usize];
+            blocks[64 + m] = row_pict[t.block_row[(0x1F000 >> 6) + m] as usize];
+        }
+        let mut pool = blocks.to_vec();
+        pool.sort_unstable();
+        pool.dedup();
+        assert!(pool.len() <= 48, "{} rows of pictographs", pool.len());
+        let (mut pict_a, mut pict_b, mut pict_rows) = ([0u8; 128], [0u8; 128], [0u8; 384]);
+        for (i, r) in blocks.iter().enumerate() {
+            let n = pool.binary_search(r).unwrap();
+            pict_a[i] = (n as u8 & 15) * 8;
+            pict_b[i] = [0, 0x80, 0x40][n >> 4];
+        }
+        for (n, r) in pool.iter().enumerate() { pict_rows[8 * n..8 * n + 8].copy_from_slice(&r.to_le_bytes()); }
+
+        #[cfg(debug_assertions)]
+        {
+            for block in 0..t.block_row.len() {
+                let row = &t.rows[t.block_row[block] as usize];
+                let base = block << 6;
+                for x in 0..64 {
+                    let c = base | x;
+                    let s = &syms[row[x] as usize];
+                    let want = match s.gcb { "L" => Some((0, 0)), "V" => Some((1, 1)), "T" => Some((2, 2)), "LV" => Some((0, 1)), "LVT" => Some((0, 2)), _ => None };
+                    assert_eq!(hangul(c as u32), want, "U+{c:04X}");
+                    if c >= 0x80 && c < 0x800 {
+                        if let Some(real) = crate::filter::real(0xC0 | (c >> 6) as u8, 0x80 | (c & 63) as u8) {
+                            assert_eq!(real, c_stop[row[x] as usize], "U+{c:04X}");
+                        }
+                    }
+                }
+            }
+            assert!((0xFE00..0xFE10).all(|c| at(c) == at(0xFE0F)));
+        }
+
+        Tables { g, v, h, props, lo, len, pict_a, pict_b, pict_rows, zwj, vs, cp_gext, cp_pict, cp_ctrl }
     }
 
     /// From the properties of every code point, as [`crate::ucd::props`] reads them.
