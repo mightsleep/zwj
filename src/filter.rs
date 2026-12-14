@@ -105,17 +105,52 @@ static BIT_LUT: [u8; 32] = [
     1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-/// Stage 2 of the AVX2 filter: asked only when a 32-byte chunk contains a lead byte from [`DANGER`].
-/// First checks `whose == v0` (12 shuffles); skips the 16 `lo`/`len` shuffles when no byte lands in an
-/// occupied slot (common in Korean Hangul and Japanese Hiragana/Katakana).
+// Compile-time proof that the Stage-1.5 fast ranges for Hangul (`EA`/`ED`), kana (`E3`), fullwidth
+// (`EF`), and Arabic (`D8`/`D9`, matching `TOLD`) agree with `filter.bin` on every mid-byte.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn stage2_avx2(p: *const u8, v0: core::arch::x86_64::__m256i) -> bool {
+const _: () = {
+    const fn slot_of(lead: u8, b1: u8) -> usize {
+        let g = BYTES[(lead & 63) as usize];
+        ((if lead >= 0xE0 { g.wrapping_add(b1) } else { g }) & 127) as usize
+    }
+    const fn active(lead: u8, b1: u8) -> bool {
+        let s = slot_of(lead, b1);
+        BYTES[64 + s] == lead && BYTES[192 + s] != 0
+    }
+    let mut b1 = 0x80u8;
+    while b1 <= 0xBF {
+        // EA: active only for b1 <= 0xAF (all Hangul syllables EA B0..BF are calm).
+        if b1 >= 0xB0 { assert!(!active(0xEA, b1)); }
+        // ED: active only for b1 >= 0x9E (all Hangul syllables ED 80..9D are calm).
+        if b1 < 0x9E { assert!(!active(0xED, b1)); }
+        // E3: active only for b1 == 0x80 (lo=0xAA, len=5) and b1 == 0x82 (lo=0x99, len=1).
+        if b1 == 0x80 {
+            let s = slot_of(0xE3, b1);
+            assert!(BYTES[64 + s] == 0xE3 && BYTES[192 + s] == 0xAA && BYTES[320 + s] == 5);
+        } else if b1 == 0x82 {
+            let s = slot_of(0xE3, b1);
+            assert!(BYTES[64 + s] == 0xE3 && BYTES[192 + s] == 0x99 && BYTES[320 + s] == 1);
+        } else {
+            assert!(!active(0xE3, b1));
+        }
+        // EF: active only for b1 in {0xAC, 0xB8, 0xBE}.
+        if b1 != 0xAC && b1 != 0xB8 && b1 != 0xBE { assert!(!active(0xEF, b1)); }
+        b1 += 1;
+    }
+    assert!(matches!(TOLD, [(0xD8, [0x80, 0x85], [0x90, 0x9A]), (0xD9, [0xB0, 0xB0], [0x8B, 0x9F])]));
+};
+
+/// Cold Stage-2 table lookup (28 `vpshufb` over the 128-slot tables in [`ROWS`]): kept out of line
+/// with its own `#[target_feature(enable = "avx2")]` (just like `kernel::whole`) so the hot
+/// Stage-1 and Stage-1.5 loops keep all YMM constants in registers.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn stage2_table_avx2(v0: core::arch::x86_64::__m256i, v1: core::arch::x86_64::__m256i, v2: core::arch::x86_64::__m256i, calm_ar: core::arch::x86_64::__m256i) -> bool {
     use core::arch::x86_64::*;
     unsafe {
         let b = |x: u8| _mm256_set1_epi8(x as i8);
         let row = |r: usize| _mm256_load_si256(ROWS.as_ptr().add(r).cast());
-        let v1 = _mm256_loadu_si256(p.add(1).cast());
         // A lead of two bytes is its own key; of three and four the byte after is added.
         let long = _mm256_cmpeq_epi8(_mm256_max_epu8(v0, b(0xE0)), v0);
         let low = _mm256_and_si256(v0, b(63));
@@ -133,7 +168,6 @@ unsafe fn stage2_avx2(p: *const u8, v0: core::arch::x86_64::__m256i) -> bool {
         if _mm256_testz_si256(hit, hit) != 0 {
             return true;
         }
-        let v2 = _mm256_loadu_si256(p.add(2).cast());
         let last = _mm256_blendv_epi8(v1, v2, long);
         let (mut lo, mut len) = (_mm256_setzero_si256(), _mm256_setzero_si256());
         for r in 0..8 {
@@ -142,21 +176,66 @@ unsafe fn stage2_avx2(p: *const u8, v0: core::arch::x86_64::__m256i) -> bool {
             len = _mm256_or_si256(len, _mm256_shuffle_epi8(row(20 + r), i));
         }
         // A byte is zero where a code point may be one the rules look at.
+        // (`D8`/`D9` stops were already rejected in Stage 1.5; any remaining zero here is a real stop.)
         let stopped = _mm256_or_si256(_mm256_subs_epu8(_mm256_sub_epi8(last, lo), len), _mm256_xor_si256(whose, v0));
-        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(stopped, _mm256_setzero_si256())) != 0 {
-            let mut idle = _mm256_setzero_si256();
-            for &(l, x, y) in &TOLD {
-                let off_x = _mm256_sub_epi8(v1, b(x[0]));
-                let in_x = _mm256_cmpeq_epi8(_mm256_min_epu8(off_x, b(x[1] - x[0])), off_x);
-                let off_y = _mm256_sub_epi8(v1, b(y[0]));
-                let in_y = _mm256_cmpeq_epi8(_mm256_min_epu8(off_y, b(y[1] - y[0])), off_y);
-                idle = _mm256_or_si256(idle, _mm256_andnot_si256(_mm256_or_si256(in_x, in_y), _mm256_cmpeq_epi8(v0, b(l))));
-            }
-            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(stopped, idle), _mm256_setzero_si256())) != 0 {
-                return false;
-            }
+        let stopped = _mm256_or_si256(stopped, calm_ar);
+        _mm256_movemask_epi8(_mm256_cmpeq_epi8(stopped, _mm256_setzero_si256())) == 0
+    }
+}
+
+/// Stage 1.5 + cold Stage 2 of the AVX2 filter: asked only when a 32-byte chunk contains a lead byte
+/// from [`DANGER`]. First clears provably calm Hangul (`EA`/`ED`), kana (`E3`), fullwidth (`EF`), and
+/// Arabic (`D8`/`D9`) leads in ~20 vector ops (and exits immediately on known stops for `E3`/`D8`/`D9`).
+/// Calls [`stage2_table_avx2`] only if another dangerous lead remains.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn stage2_avx2(p: *const u8, v0: core::arch::x86_64::__m256i, d: core::arch::x86_64::__m256i) -> bool {
+    use core::arch::x86_64::*;
+    unsafe {
+        let b = |x: u8| _mm256_set1_epi8(x as i8);
+        let (v1, v2) = (_mm256_loadu_si256(p.add(1).cast()), _mm256_loadu_si256(p.add(2).cast()));
+
+        // Signed compares on continuation bytes `0x80..=0xBF` match unsigned order (`-128..=-65`).
+        let is_ea = _mm256_cmpeq_epi8(v0, b(0xEA));
+        let is_ed = _mm256_cmpeq_epi8(v0, b(0xED));
+        let is_e3 = _mm256_cmpeq_epi8(v0, b(0xE3));
+        let is_ef = _mm256_cmpeq_epi8(v0, b(0xEF));
+        let is_d8 = _mm256_cmpeq_epi8(v0, b(0xD8));
+        let is_d9 = _mm256_cmpeq_epi8(v0, b(0xD9));
+
+        let calm_ko = _mm256_or_si256(
+            _mm256_and_si256(is_ea, _mm256_cmpgt_epi8(v1, b(0xAF))),
+            _mm256_and_si256(is_ed, _mm256_cmpgt_epi8(b(0x9E), v1)),
+        );
+        let e3_stop = _mm256_and_si256(
+            is_e3,
+            _mm256_or_si256(
+                _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), _mm256_and_si256(_mm256_cmpgt_epi8(v2, b(0xA9)), _mm256_cmpgt_epi8(b(0xB0), v2))),
+                _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x82)), _mm256_and_si256(_mm256_cmpgt_epi8(v2, b(0x98)), _mm256_cmpgt_epi8(b(0x9B), v2))),
+            ),
+        );
+        let calm_e3 = _mm256_andnot_si256(e3_stop, is_e3);
+        let ef_bad = _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0xAC)), _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0xB8)), _mm256_cmpeq_epi8(v1, b(0xBE))));
+        let calm_ef = _mm256_andnot_si256(ef_bad, is_ef);
+        let d8_stop = _mm256_and_si256(
+            is_d8,
+            _mm256_or_si256(_mm256_cmpgt_epi8(b(0x86), v1), _mm256_and_si256(_mm256_cmpgt_epi8(v1, b(0x8F)), _mm256_cmpgt_epi8(b(0x9B), v1))),
+        );
+        let d9_stop = _mm256_and_si256(
+            is_d9,
+            _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0xB0)), _mm256_and_si256(_mm256_cmpgt_epi8(v1, b(0x8A)), _mm256_cmpgt_epi8(b(0xA0), v1))),
+        );
+        let known_stop = _mm256_or_si256(e3_stop, _mm256_or_si256(d8_stop, d9_stop));
+        if _mm256_testz_si256(known_stop, known_stop) == 0 {
+            return false;
         }
-        true
+        let calm_ar = _mm256_or_si256(is_d8, is_d9);
+        let calm = _mm256_or_si256(_mm256_or_si256(calm_ko, calm_e3), _mm256_or_si256(calm_ef, calm_ar));
+        let rem = _mm256_andnot_si256(calm, d);
+        if _mm256_testz_si256(rem, rem) != 0 {
+            return true;
+        }
+        stage2_table_avx2(v0, v1, v2, calm_ar)
     }
 }
 
@@ -171,9 +250,8 @@ unsafe fn check_avx2(p: *const u8, danger_tbl: core::arch::x86_64::__m256i, bit_
         let v0 = _mm256_loadu_si256(p.cast());
         // Map 0xC0..=0xFF -> 0..=7 (MSB=0), 0x00..=0xBF -> 232..=255 (MSB=1 -> pshufb yields 0).
         let hi = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(v0, 3), b(0x1F)), b((-24i8) as u8));
-        let danger = _mm256_shuffle_epi8(danger_tbl, hi);
-        let bit = _mm256_shuffle_epi8(bit_tbl, _mm256_and_si256(v0, b(7)));
-        if _mm256_testz_si256(danger, bit) == 0 && !stage2_avx2(p, v0) {
+        let d = _mm256_and_si256(_mm256_shuffle_epi8(danger_tbl, hi), _mm256_shuffle_epi8(bit_tbl, _mm256_and_si256(v0, b(7))));
+        if _mm256_testz_si256(d, d) == 0 && !stage2_avx2(p, v0, d) {
             return None;
         }
         let before = _mm256_loadu_si256(p.offset(-1).cast());
@@ -228,7 +306,7 @@ pub(crate) unsafe fn run(bytes: &[u8], start: usize, bits: &mut [u64]) -> usize 
                 continue;
             }
             // Fall back to 32-byte Stage-2 for the failing half (or both halves).
-            if _mm256_testz_si256(d0, d0) == 0 && !stage2_avx2(p, v0) {
+            if _mm256_testz_si256(d0, d0) == 0 && !stage2_avx2(p, v0, d0) {
                 break;
             }
             let b0 = _mm256_loadu_si256(p.offset(-1).cast());
@@ -245,7 +323,7 @@ pub(crate) unsafe fn run(bytes: &[u8], start: usize, bits: &mut [u64]) -> usize 
                 bit += 32;
             }
             i += 32;
-            if _mm256_testz_si256(d1, d1) == 0 && !stage2_avx2(p.add(32), v1) {
+            if _mm256_testz_si256(d1, d1) == 0 && !stage2_avx2(p.add(32), v1, d1) {
                 break;
             }
             let b1 = _mm256_loadu_si256(p.add(31).cast());

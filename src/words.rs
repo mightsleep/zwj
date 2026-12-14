@@ -705,18 +705,29 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) -> u
             classes = classes.blend(at(NO), v.cmp_ge(at(0x80))).blend(at(YET), lead);
             classes = classes.blend(v.and(at(15)).lut16(WHOLE), lead.and(v.cmp_lt(at(0xF0))).and(v.cmp_ge(at(0xE0))));
             // What is kept is asked only where a code point has no class yet, which is asked once: not of
-            // ASCII, nor of ideographs.
+            // ASCII, nor of ideographs. Skip permutes for leads/rows that don't match any remaining `YET` lane.
             let lead_hit = |x: u8| v.cmp_eq(at(x));
             let row_hit = |r: &Row<I::U8x64>| v.cmp_eq(r.lead).and(v1.cmp_eq(r.next).or(r.two));
             let mut left = classes.cmp_eq(at(YET)).to_bitmask();
             if left != 0 && leads[0].0 != 0xFF {
-                for &(x, under) in &leads { classes = classes.blend(under.permute(v1), lead_hit(x)); }
-                // Where the leads said it all, as in Hangul, the rows are not asked.
+                for &(x, under) in &leads {
+                    if x != 0xFF {
+                        let m = lead_hit(x);
+                        if m.to_bitmask() & left != 0 { classes = classes.blend(under.permute(v1), m); }
+                    }
+                }
                 left = classes.cmp_eq(at(YET)).to_bitmask();
             }
             if left != 0 {
-                for r in &rows { classes = classes.blend(r.classes.permute(v2.blend(v1, r.two)), row_hit(r)); }
-                left = classes.cmp_eq(at(YET)).to_bitmask();
+                for r in &rows {
+                    let m = row_hit(r);
+                    let hit = m.to_bitmask();
+                    if hit & left != 0 {
+                        classes = classes.blend(r.classes.permute(v2.blend(v1, r.two)), m);
+                        left &= !hit;
+                        if left == 0 { break; }
+                    }
+                }
             }
             yet = left;
             // How much of this chunk each of the kept answered is counted only when one has to go.

@@ -19,7 +19,7 @@
 const LEFT = 'core::core_arch::|hakmem::lanes::|SpecArrayEq|zwj::kinds::Kinds>::(chunk|keep)|zwj::kernel::sparse|zwj::filter::(stage2_avx2|check_avx2)'
 # The functions that are kernels: the trampolines of the levels, and every function of ours that has
 # `#[target_feature]` and is entered from outside.
-const KERNEL = 'trampoline::<.*zwj::|Level>::call::<zwj::|zwj::[a-z0-9_]+::wide::|zwj::utf8::pass|zwj::kernel::(kernel|calm|stops|whole)|zwj::words::fill_window_wide|zwj::pipeline::direct|zwj::filter::(block|run|calm)'
+const KERNEL = 'trampoline::<.*zwj::|Level>::call::<zwj::|zwj::[a-z0-9_]+::wide::|zwj::utf8::pass|zwj::kernel::(kernel|calm|stops|whole)|zwj::words::fill_window_wide|zwj::pipeline::direct|zwj::filter::(block|run|calm|stage2_table_avx2)'
 # The entries a reading is to have met. One that no binary holds was not read: nothing calls it there.
 const ENTRIES = [
     'zwj::kernel::kernel' 'zwj::kernel::calm' 'zwj::kernel::stops' 'zwj::pipeline::direct' 'zwj::pipeline::direct_on'
