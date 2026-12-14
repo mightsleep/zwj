@@ -361,8 +361,19 @@ mod wide {
                     let (mut marks, mut deep) = (0u64, 0u64);
                     let (was_joined, was_hard) = (joined, hard);
                     (joined, hard) = (false, None);
+                    let seldom = _mm512_test_epi8_mask(f, at(MARK | RARE | DEEP)) != 0;
+                    // A chunk where every byte is a code point and none is to be taken out is its own row.
+                    if starts == !0 && !seldom && !was_joined && spaces & (spaces << 1 | spaced) == 0 {
+                        _mm512_storeu_si512(ks.as_mut_ptr().add(end) as *mut _, kinds);
+                        let within = _mm512_test_epi8_mask(f, at(WITHIN));
+                        (kept_items[c], kept_many[c], kept_link[c], kept_within[c], kept_deep[c]) = (!0, 64, _mm512_test_epi8_mask(f, at(LINK)), within, 0);
+                        kept_digit[c] = if within != 0 { _mm512_test_epi8_mask(f, at(DIGIT)) } else { 0 };
+                        end += 64;
+                        spaced = spaces >> 63;
+                        continue;
+                    }
                     // Seldom: a mark, a kind that goes one by one, one whose state is looked at.
-                    if _mm512_test_epi8_mask(f, at(MARK | RARE | DEEP)) != 0 {
+                    if seldom {
                         marks = _mm512_test_epi8_mask(f, at(MARK));
                         deep = _mm512_test_epi8_mask(f, at(DEEP));
                         if _mm512_test_epi8_mask(f, at(RARE)) != 0 { kept_why[c] = 1; joined = _mm512_cmpeq_epi8_mask(kinds, at(T.zwj)) >> last & 1 != 0; }

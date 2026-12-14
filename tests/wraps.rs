@@ -110,6 +110,26 @@ fn the_corpus_breaks_as_the_rules_say() {
     }
 }
 
+/// The kernel takes a chunk at a time and the rules do not: what one chunk ends with, the next must know of.
+/// Here it is spaces, which the kernel keeps one of where they come in a row.
+#[test]
+fn a_seam_between_chunks_does_not_show() {
+    let set = b"a1 \t\n\"'()[],.:;!?-/%$";
+    let mut text = vec![b'x'; 256];
+    for &a in set {
+        for &b in set {
+            for &c in set {
+                for spaces in 0..4 {
+                    (text[61], text[62], text[63]) = (a, if spaces & 1 != 0 { b' ' } else { b }, b' ');
+                    (text[64], text[65], text[66]) = (if spaces & 2 != 0 { b' ' } else { c }, c, b);
+                    let text = std::str::from_utf8(&text).unwrap();
+                    assert!(zwj::wraps(text).bits() == zwj::wraps_portable(text).bits(), "{:?}", &text[58..70]);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_pieces_are_what_a_line_is_filled_with() {
     let wraps = zwj::wraps("Is it $3.50 (or so)? Well-known.\nYes");
