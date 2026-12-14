@@ -430,8 +430,6 @@ impl Segmenter {
             if c.kind[class] == 0 { continue; }
             let (from, entry) = (i, state);
             let mut armed = u64::from(c.armed[state]);
-            // Whether the bytes before `i` were let through by the filter.
-            let mut passed = false;
             while i + 16 <= bytes.len() {
                 let b = &bytes[i..i + 16];
                 let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
@@ -475,22 +473,29 @@ impl Segmenter {
                         ask = i + 64;
                     } else if i + STEP + 2 > bytes.len() {
                         ask = usize::MAX;
-                    // SAFETY: a code point is before `i`, and two bytes more than a step are of the text;
-                    // `filter` is set where the machine has what the filter is compiled for.
-                    } else if let Some(starts) = unsafe { crate::filter::block(bytes.as_ptr().add(i)) } {
-                        mark!(i, u64::from(starts), STEP);
-                        i += STEP;
-                        (passed, waits) = (true, 0);
-                        continue;
                     } else {
+                        bits[at] |= acc;
+                        acc = 0;
+                        // SAFETY: a code point is before `i` (`i >= 1`), `bits` has a spare word, and
+                        // `filter` is set where the machine has what the filter is compiled for.
+                        let end = unsafe { crate::filter::run(bytes, i, bits) };
+                        if end > i {
+                            i = end;
+                            at = i / 64;
+                            if i + STEP + 2 > bytes.len() {
+                                ask = usize::MAX;
+                            } else {
+                                waits = 1;
+                                ask = i + 16;
+                            }
+                            // What the filter let through may end in a code point that is not soft, a control: a
+                            // mark after it would stick here. The machine goes on from it.
+                            let last = text[text.floor_char_boundary(i - 1)..].chars().next().unwrap();
+                            if c.kind[self.class(last)] == 0 { break; }
+                            continue;
+                        }
                         waits = (2 * waits + 1).min(255);
                         ask = i + 16 * waits;
-                    }
-                    // What the filter let through may end in a code point that is not soft, a control: a
-                    // mark after it would stick here. The machine goes on from it.
-                    if core::mem::take(&mut passed) {
-                        let last = text[text.floor_char_boundary(i - 1)..].chars().next().unwrap();
-                        if c.kind[self.class(last)] == 0 { break; }
                     }
                 }
                 let kind = |k: usize| {
@@ -593,7 +598,7 @@ impl Segmenter {
                 if bytes.len() < self.table || self.table > 0 && ((1..=FOURS).contains(&fours) || stops <= STOPS) {
                     // A stop among the first bytes leaves nothing to skip: the table from the start, as ever.
                     if stop < 16 { return self.few_walked(text); }
-                    return self.few_stopped(text, bits, stop);
+                    return self.few_stopped(text, bits, stop, stop + 1);
                 }
                 let mut buf = [0u8; BEFORE + FEW + AFTER];
                 buf[BEFORE..BEFORE + bytes.len()].copy_from_slice(bytes);
@@ -603,19 +608,22 @@ impl Segmenter {
             if bytes.len() % 64 != 0 { bits[chunks - 1] &= (1 << (bytes.len() % 64)) - 1; }
             return bits;
         }
-        // Without the kernel its filter is still to be asked, sixteen bytes a step.
-        #[cfg(target_arch = "aarch64")]
+        // Without the kernel its filter is still to be asked, sixteen or thirty-two bytes a step.
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if self.filter {
             // A lead of four bytes among the first sixteen is mostly an emoji, which the filter stops: a
             // look that costs less than the filter's tables do.
             if bytes.len() >= 16 && bytes[..16].iter().fold(0, |m, &b| m.max(b)) >= 0xF0 { return self.few_from(text, 0, 16); }
-            match crate::filter::calm(bytes, &mut bits) {
+            #[allow(unused_unsafe)]
+            match unsafe { crate::filter::calm(bytes, &mut bits) } {
                 Ok(()) => {
                     if bytes.len() % 64 != 0 { bits[bytes.len() / 64] &= (1 << (bytes.len() % 64)) - 1; }
                     return bits;
                 }
                 // The table is told where the filter stopped, and does not ask it of those bytes again.
-                Err(at) => return self.few_from(text, 0, at + 16),
+                #[cfg(target_arch = "x86_64")]
+                Err(at) if at >= 32 => return self.few_stopped(text, bits, at, at + crate::filter::STEP),
+                Err(at) => return self.few_from(text, 0, at + crate::filter::STEP),
             }
         }
         self.few_walked(text)
@@ -624,13 +632,13 @@ impl Segmenter {
     /// The bitmap of a short text the filter stopped first at the byte `stop`, where `bits` are the starts
     /// of its code points up to there. All before the stop is let through: the table goes from the code
     /// point before the stop, which nothing before it reaches, as it is calm and so are all before it. Its
-    /// own bit is the filter's, which knows a CR before an LF; and the filter is not asked of the stop again.
+    /// own bit is the filter's, which knows a CR before an LF; and the filter is not asked before `ask`.
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn few_stopped(&self, text: &str, mut bits: [u64; FEW / 64], stop: usize) -> [u64; FEW / 64] {
+    fn few_stopped(&self, text: &str, mut bits: [u64; FEW / 64], stop: usize, ask: usize) -> [u64; FEW / 64] {
         let bytes = text.as_bytes();
         let from = (0..stop).rev().find(|&i| bytes[i] & 0xC0 != 0x80).unwrap_or(0);
-        let walked = self.few_from(text, from, stop + 1);
+        let walked = self.few_from(text, from, ask);
         for (w, word) in bits.iter_mut().enumerate() {
             let kept = if from / 64 > w { !0 } else if from / 64 == w { !0 >> (63 - from % 64) } else { 0 };
             *word = *word & kept | walked[w] & !kept;

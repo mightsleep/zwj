@@ -19,6 +19,7 @@ pub const BYTES: &[u8; 448] = include_bytes!("filter.bin");
 pub const TOLD: [(u8, [u8; 2], [u8; 2]); 2] = [(0xD8, [0x80, 0x85], [0x90, 0x9A]), (0xD9, [0xB0, 0xB0], [0x8B, 0x9F])];
 
 /// Whether a code point of two bytes is one the rules look at, where its lead is one of [`TOLD`].
+#[inline(always)]
 pub fn real(lead: u8, next: u8) -> Option<bool> {
     TOLD.iter().find(|t| t.0 == lead).map(|&(_, a, b)| (a[0]..=a[1]).contains(&next) || (b[0]..=b[1]).contains(&next))
 }
@@ -78,49 +79,259 @@ static ROWS: [[u8; 32]; 28] = {
     rows
 };
 
-/// Thirty-two bytes with AVX2, which looks a byte up in sixteen: a table of 64 is four such, and of 128
-/// eight. An index is of a row where it is under sixteen once the row's number is taken out of it, and
-/// seven bits added to it leave it so; any other goes over the top bit, and is looked up as zero.
-///
-/// # Safety
-///
-/// The byte before `p` and the thirty-four from it are read, and the machine has AVX2.
+/// 64-bit bitset (8 bytes, repeated in both 128-bit lanes) of UTF-8 lead bytes `0xC0..=0xFF` that
+/// appear in at least one active filter slot. Any chunk containing no lead from this set is calm
+/// without touching the 128-slot tables.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn block(p: *const u8) -> Option<u32> {
+static DANGER: [u8; 32] = {
+    let mut t = [0u8; 32];
+    let mut s = 0;
+    while s < 128 {
+        let lead = BYTES[64 + s];
+        let lo = BYTES[192 + s];
+        if lead >= 0xC0 && lead != 0xFF && lo != 0 {
+            let idx = (lead - 0xC0) as usize;
+            t[idx >> 3] |= 1 << (idx & 7);
+            t[16 + (idx >> 3)] |= 1 << (idx & 7);
+        }
+        s += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "x86_64")]
+static BIT_LUT: [u8; 32] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Stage 2 of the AVX2 filter: asked only when a 32-byte chunk contains a lead byte from [`DANGER`].
+/// First checks `whose == v0` (12 shuffles); skips the 16 `lo`/`len` shuffles when no byte lands in an
+/// occupied slot (common in Korean Hangul and Japanese Hiragana/Katakana).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn stage2_avx2(p: *const u8, v0: core::arch::x86_64::__m256i) -> bool {
     use core::arch::x86_64::*;
     unsafe {
         let b = |x: u8| _mm256_set1_epi8(x as i8);
-        let at = |d: isize| _mm256_loadu_si256(p.offset(d).cast());
         let row = |r: usize| _mm256_load_si256(ROWS.as_ptr().add(r).cast());
-        let (before, v0, v1, v2) = (at(-1), at(0), at(1), at(2));
+        let v1 = _mm256_loadu_si256(p.add(1).cast());
         // A lead of two bytes is its own key; of three and four the byte after is added.
         let long = _mm256_cmpeq_epi8(_mm256_max_epu8(v0, b(0xE0)), v0);
         let low = _mm256_and_si256(v0, b(63));
         let mut key = _mm256_setzero_si256();
-        for r in 0..4 { key = _mm256_or_si256(key, _mm256_shuffle_epi8(row(r), _mm256_adds_epu8(_mm256_xor_si256(low, b(16 * r as u8)), b(0x70)))); }
+        for r in 0..4 {
+            key = _mm256_or_si256(key, _mm256_shuffle_epi8(row(r), _mm256_adds_epu8(_mm256_xor_si256(low, b(16 * r as u8)), b(0x70))));
+        }
         let slot = _mm256_and_si256(_mm256_add_epi8(key, _mm256_and_si256(v1, long)), b(0x7F));
-        let last = _mm256_blendv_epi8(v1, v2, long);
-        let (mut whose, mut lo, mut len) = (_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256());
+        let mut whose = _mm256_setzero_si256();
         for r in 0..8 {
             let i = _mm256_adds_epu8(_mm256_xor_si256(slot, b(16 * r as u8)), b(0x70));
             whose = _mm256_or_si256(whose, _mm256_shuffle_epi8(row(4 + r), i));
+        }
+        let hit = _mm256_cmpeq_epi8(whose, v0);
+        if _mm256_testz_si256(hit, hit) != 0 {
+            return true;
+        }
+        let v2 = _mm256_loadu_si256(p.add(2).cast());
+        let last = _mm256_blendv_epi8(v1, v2, long);
+        let (mut lo, mut len) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        for r in 0..8 {
+            let i = _mm256_adds_epu8(_mm256_xor_si256(slot, b(16 * r as u8)), b(0x70));
             lo = _mm256_or_si256(lo, _mm256_shuffle_epi8(row(12 + r), i));
             len = _mm256_or_si256(len, _mm256_shuffle_epi8(row(20 + r), i));
         }
         // A byte is zero where a code point may be one the rules look at.
         let stopped = _mm256_or_si256(_mm256_subs_epu8(_mm256_sub_epi8(last, lo), len), _mm256_xor_si256(whose, v0));
         if _mm256_movemask_epi8(_mm256_cmpeq_epi8(stopped, _mm256_setzero_si256())) != 0 {
-            // Stopped: and for something, or for a digit that the interval of an Arabic lead reaches over.
-            // All ones where the lead is such a one and the byte after it is of neither of its runs: a
-            // byte is within a run where taking the run's first away leaves it no more than the run's length.
-            let within = |r: [u8; 2]| { let off = _mm256_sub_epi8(v1, b(r[0])); _mm256_cmpeq_epi8(_mm256_min_epu8(off, b(r[1] - r[0])), off) };
-            let idle = TOLD.iter().fold(_mm256_setzero_si256(), |m, &(l, x, y)| _mm256_or_si256(m, _mm256_andnot_si256(_mm256_or_si256(within(x), within(y)), _mm256_cmpeq_epi8(v0, b(l)))));
-            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(stopped, idle), _mm256_setzero_si256())) != 0 { return None; }
+            let mut idle = _mm256_setzero_si256();
+            for &(l, x, y) in &TOLD {
+                let off_x = _mm256_sub_epi8(v1, b(x[0]));
+                let in_x = _mm256_cmpeq_epi8(_mm256_min_epu8(off_x, b(x[1] - x[0])), off_x);
+                let off_y = _mm256_sub_epi8(v1, b(y[0]));
+                let in_y = _mm256_cmpeq_epi8(_mm256_min_epu8(off_y, b(y[1] - y[0])), off_y);
+                idle = _mm256_or_si256(idle, _mm256_andnot_si256(_mm256_or_si256(in_x, in_y), _mm256_cmpeq_epi8(v0, b(l))));
+            }
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(stopped, idle), _mm256_setzero_si256())) != 0 {
+                return false;
+            }
         }
+        true
+    }
+}
+
+/// Thirty-two bytes with AVX2: Stage 1 rejects non-calm leads in two shuffles (`DANGER`), Stage 2 asks
+/// the 128-slot tables only when needed.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn check_avx2(p: *const u8, danger_tbl: core::arch::x86_64::__m256i, bit_tbl: core::arch::x86_64::__m256i) -> Option<u32> {
+    use core::arch::x86_64::*;
+    unsafe {
+        let b = |x: u8| _mm256_set1_epi8(x as i8);
+        let v0 = _mm256_loadu_si256(p.cast());
+        // Map 0xC0..=0xFF -> 0..=7 (MSB=0), 0x00..=0xBF -> 232..=255 (MSB=1 -> pshufb yields 0).
+        let hi = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(v0, 3), b(0x1F)), b((-24i8) as u8));
+        let danger = _mm256_shuffle_epi8(danger_tbl, hi);
+        let bit = _mm256_shuffle_epi8(bit_tbl, _mm256_and_si256(v0, b(7)));
+        if _mm256_testz_si256(danger, bit) == 0 && !stage2_avx2(p, v0) {
+            return None;
+        }
+        let before = _mm256_loadu_si256(p.offset(-1).cast());
         let crlf = _mm256_and_si256(_mm256_cmpeq_epi8(before, b(13)), _mm256_cmpeq_epi8(v0, b(10)));
         Some(_mm256_movemask_epi8(_mm256_andnot_si256(crlf, _mm256_cmpgt_epi8(v0, b(0xBF)))) as u32)
     }
+}
+
+/// Pass consecutive 32-byte blocks through the AVX2 filter starting at byte `start`, writing cluster
+/// starts directly into `bits` (which must have all bits at and after `start` zeroed and length at
+/// least `bytes.len().div_ceil(64) + 1`). Returns the first byte offset not passed.
+///
+/// # Safety
+///
+/// The machine has AVX2, and `start >= 1`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn run(bytes: &[u8], start: usize, bits: &mut [u64]) -> usize {
+    use core::arch::x86_64::*;
+    assert!(start >= 1 && bits.len() >= bytes.len().div_ceil(64) + 1);
+    unsafe {
+        let b = |x: u8| _mm256_set1_epi8(x as i8);
+        let danger_tbl = _mm256_load_si256(DANGER.as_ptr().cast());
+        let bit_tbl = _mm256_load_si256(BIT_LUT.as_ptr().cast());
+        let (mut i, mut w, mut bit) = (start, start >> 6, start & 63);
+        let mut acc = *bits.get_unchecked(w);
+        // Fast 64-byte Stage-1 loop: two 32-byte vectors checked with one `vptest`, one word store.
+        let (m1f, m24, m7, cr, lf, bf) = (b(0x1F), b((-24i8) as u8), b(7), b(13), b(10), b(0xBF));
+        while i + 66 <= bytes.len() {
+            let p = bytes.as_ptr().add(i);
+            let (v0, v1) = (_mm256_loadu_si256(p.cast()), _mm256_loadu_si256(p.add(32).cast()));
+            let d0 = _mm256_and_si256(
+                _mm256_shuffle_epi8(danger_tbl, _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(v0, 3), m1f), m24)),
+                _mm256_shuffle_epi8(bit_tbl, _mm256_and_si256(v0, m7)),
+            );
+            let d1 = _mm256_and_si256(
+                _mm256_shuffle_epi8(danger_tbl, _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(v1, 3), m1f), m24)),
+                _mm256_shuffle_epi8(bit_tbl, _mm256_and_si256(v1, m7)),
+            );
+            let both = _mm256_or_si256(d0, d1);
+            if _mm256_testz_si256(both, both) != 0 {
+                let (b0, b1) = (_mm256_loadu_si256(p.offset(-1).cast()), _mm256_loadu_si256(p.add(31).cast()));
+                let c0 = _mm256_and_si256(_mm256_cmpeq_epi8(b0, cr), _mm256_cmpeq_epi8(v0, lf));
+                let c1 = _mm256_and_si256(_mm256_cmpeq_epi8(b1, cr), _mm256_cmpeq_epi8(v1, lf));
+                let s0 = _mm256_movemask_epi8(_mm256_andnot_si256(c0, _mm256_cmpgt_epi8(v0, bf))) as u32;
+                let s1 = _mm256_movemask_epi8(_mm256_andnot_si256(c1, _mm256_cmpgt_epi8(v1, bf))) as u32;
+                let m = u64::from(s0) | (u64::from(s1) << 32);
+                *bits.get_unchecked_mut(w) = acc | (m << bit);
+                w += 1;
+                acc = if bit > 0 { m >> (64 - bit) } else { 0 };
+                i += 64;
+                continue;
+            }
+            // Fall back to 32-byte Stage-2 for the failing half (or both halves).
+            if _mm256_testz_si256(d0, d0) == 0 && !stage2_avx2(p, v0) {
+                break;
+            }
+            let b0 = _mm256_loadu_si256(p.offset(-1).cast());
+            let c0 = _mm256_and_si256(_mm256_cmpeq_epi8(b0, cr), _mm256_cmpeq_epi8(v0, lf));
+            let s0 = _mm256_movemask_epi8(_mm256_andnot_si256(c0, _mm256_cmpgt_epi8(v0, bf))) as u32;
+            let m0 = u64::from(s0);
+            acc |= m0 << bit;
+            if bit >= 32 {
+                *bits.get_unchecked_mut(w) = acc;
+                w += 1;
+                acc = if bit > 32 { m0 >> (64 - bit) } else { 0 };
+                bit -= 32;
+            } else {
+                bit += 32;
+            }
+            i += 32;
+            if _mm256_testz_si256(d1, d1) == 0 && !stage2_avx2(p.add(32), v1) {
+                break;
+            }
+            let b1 = _mm256_loadu_si256(p.add(31).cast());
+            let c1 = _mm256_and_si256(_mm256_cmpeq_epi8(b1, cr), _mm256_cmpeq_epi8(v1, lf));
+            let s1 = _mm256_movemask_epi8(_mm256_andnot_si256(c1, _mm256_cmpgt_epi8(v1, bf))) as u32;
+            let m1 = u64::from(s1);
+            acc |= m1 << bit;
+            if bit >= 32 {
+                *bits.get_unchecked_mut(w) = acc;
+                w += 1;
+                acc = if bit > 32 { m1 >> (64 - bit) } else { 0 };
+                bit -= 32;
+            } else {
+                bit += 32;
+            }
+            i += 32;
+        }
+        while i + STEP + 2 <= bytes.len() {
+            let Some(starts) = check_avx2(bytes.as_ptr().add(i), danger_tbl, bit_tbl) else { break };
+            let m = u64::from(starts);
+            acc |= m << bit;
+            if bit >= 32 {
+                *bits.get_unchecked_mut(w) = acc;
+                w += 1;
+                acc = if bit > 32 { m >> (64 - bit) } else { 0 };
+                bit -= 32;
+            } else {
+                bit += 32;
+            }
+            i += STEP;
+        }
+        *bits.get_unchecked_mut(w) = acc;
+        i
+    }
+}
+
+/// The bitmap of a short text where the AVX2 filter lets all of it through. Where it stops, returns
+/// `Err(at)` with `bounds` holding the valid starts up to `at`.
+///
+/// # Safety
+///
+/// The machine has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn calm(text: &[u8], bounds: &mut [u64; crate::pieces::FEW / 64]) -> Result<(), usize> {
+    use core::arch::x86_64::*;
+    assert!(text.len() <= crate::pieces::FEW);
+    unsafe {
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 1 + crate::pieces::FEW + STEP + 2];
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        let pad_end = 1 + text.len().next_multiple_of(STEP) + 2;
+        *ptr = 0;
+        core::ptr::copy_nonoverlapping(text.as_ptr(), ptr.add(1), text.len());
+        core::ptr::write_bytes(ptr.add(1 + text.len()), 0, pad_end - (1 + text.len()));
+        let danger_tbl = _mm256_load_si256(DANGER.as_ptr().cast());
+        let bit_tbl = _mm256_load_si256(BIT_LUT.as_ptr().cast());
+        for at in (0..text.len()).step_by(STEP) {
+            let starts = check_avx2(ptr.add(1 + at), danger_tbl, bit_tbl).ok_or(at)?;
+            bounds[at / 64] |= u64::from(starts) << (at % 64);
+        }
+        Ok(())
+    }
+}
+
+/// Pass consecutive 16-byte blocks through the NEON filter starting at byte `start`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn run(bytes: &[u8], start: usize, bits: &mut [u64]) -> usize {
+    assert!(start >= 1 && bits.len() >= bytes.len().div_ceil(64) + 1);
+    let (mut i, mut w, mut b) = (start, start >> 6, start & 63);
+    let mut acc = bits[w];
+    while i + STEP + 2 <= bytes.len() {
+        let Some(starts) = (unsafe { block(bytes.as_ptr().add(i)) }) else { break };
+        let m = u64::from(starts);
+        acc |= m << b;
+        if b >= 48 {
+            bits[w] = acc;
+            w += 1;
+            acc = if b > 48 { m >> (64 - b) } else { 0 };
+            b -= 48;
+        } else {
+            b += 16;
+        }
+        i += STEP;
+    }
+    bits[w] = acc;
+    i
 }
 
 /// How many bytes the filter is asked of at a time.
@@ -131,8 +342,8 @@ pub(crate) const STEP: usize = 16;
 
 /// No filter on a machine that has neither.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-pub(crate) unsafe fn block(_: *const u8) -> Option<u32> {
-    None
+pub(crate) unsafe fn run(_: &[u8], start: usize, _: &mut [u64]) -> usize {
+    start
 }
 
 /// The bitmap of a short text where the filter lets all of it through, which is most short texts that are
