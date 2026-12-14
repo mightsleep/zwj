@@ -155,11 +155,10 @@ struct Tables {
     h2: u8,
     h3: u8,
     zwj: u8,
-    /// The row of a block of 64 code points, two bytes each, and the rows: a kind a code point. And the
-    /// rows with the two kinds of Hangul syllable as one, which the kernel reads.
+    /// The row of a block of 64 code points, two bytes each, and the rows: a kind a code point, the two
+    /// kinds of Hangul syllable as one, `h2`. Which of the two a syllable is, its number says.
     index: &'static [u8],
     rows: &'static [u8],
-    merged: &'static [u8],
     /// By state and kind: the next state; and bit 0 a break before the code point, bit 1 that what
     /// follows has to be asked, and from bit 2 which asking it is.
     next: &'static [u8],
@@ -187,10 +186,10 @@ impl Tables {
         let (ascii, flags, alone, kflags, reset, field, offset, left) = (fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at));
         let (class, new, whole, under, pairs, pair_bits) = (fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at), fixed(b, &mut at));
         let few: &[u8; 8] = fixed(b, &mut at);
-        let (index, rows, merged) = (part(b, &mut at, 2 * BLOCKS), part(b, &mut at, rows), part(b, &mut at, rows));
+        let (index, rows) = (part(b, &mut at, 2 * BLOCKS), part(b, &mut at, rows));
         let (next, meta, look) = (part(b, &mut at, 64 * states), part(b, &mut at, 64 * states), part(b, &mut at, 512 * asks));
         assert!(at == b.len());
-        Tables { ascii, flags, alone, kflags, reset, field, offset, left, class, new, whole, under, pairs, pair_bits, start: few[0], number: few[1], h2: few[2], h3: few[3], zwj: few[4], pairs_used: few[5], index, rows, merged, next, meta, look }
+        Tables { ascii, flags, alone, kflags, reset, field, offset, left, class, new, whole, under, pairs, pair_bits, start: few[0], number: few[1], h2: few[2], h3: few[3], zwj: few[4], pairs_used: few[5], index, rows, next, meta, look }
     }
 
     /// Where the row of a block of 64 code points starts in the rows.
@@ -209,9 +208,9 @@ impl Tables {
 
 static T: Tables = Tables::of(WRAPS);
 
-/// The kind of the code point at `p`, by `rows`, and its length in bytes. The text is valid UTF-8.
+/// The kind of the code point at `p` and its length in bytes. The text is valid UTF-8.
 #[inline(always)]
-fn kind_at(rows: &[u8], b: &[u8], p: usize) -> (u8, usize) {
+fn kind_at(b: &[u8], p: usize) -> (u8, usize) {
     let x = b[p] as usize;
     let next = |i: usize| b[p + i] as usize & 0x3F;
     let (c, len) = match x {
@@ -220,7 +219,9 @@ fn kind_at(rows: &[u8], b: &[u8], p: usize) -> (u8, usize) {
         ..0xF0 => ((x & 0x0F) << 12 | next(1) << 6 | next(2), 3),
         _ => ((x & 0x07) << 18 | next(1) << 12 | next(2) << 6 | next(3), 4),
     };
-    (rows[T.row(c >> 6) + (c & 63)], len)
+    let k = T.rows[T.row(c >> 6) + (c & 63)];
+    // A Hangul syllable with no final consonant is every twenty-eighth.
+    (if k == T.h2 && (c - 0xAC00) % 28 != 0 { T.h3 } else { k }, len)
 }
 
 /// What the two code points after say, where the table could not: marks that hold on to what is before
@@ -230,7 +231,7 @@ fn ask_after(s: &[u8], mut i: usize, which: usize, before: usize) -> bool {
     let (mut seen, mut hard) = ([63usize; 2], T.flags[before] & HARD != 0);
     let mut n = 0;
     while n < 2 && i < s.len() {
-        let (k, len) = kind_at(T.rows, s, i);
+        let (k, len) = kind_at(s, i);
         i += len;
         if T.flags[k as usize] & MARK != 0 {
             if !hard { continue; }
@@ -250,7 +251,7 @@ fn ask_after(s: &[u8], mut i: usize, which: usize, before: usize) -> bool {
 fn walk(s: &[u8], bits: &mut [u64]) {
     let (mut i, mut state) = (0, T.start as usize);
     while i < s.len() {
-        let (k, len) = kind_at(T.rows, s, i);
+        let (k, len) = kind_at(s, i);
         let e = T.trans(state, k as usize);
         let mut yes = e >> 8 & 1;
         if e & 0x200 != 0 { yes = ask_after(s, i + len, e >> 10, k as usize) as usize; }
@@ -266,7 +267,11 @@ fn walk(s: &[u8], bits: &mut [u64]) {
 #[cfg(target_arch = "x86_64")]
 mod wide {
     use super::*;
+    use crate::kinds::{Kinds, Table};
     use core::arch::x86_64::*;
+
+    /// The kinds as the kernel of the kinds reads them: the two kinds of Hangul syllable are one.
+    static KINDS: Table = Table { ascii: T.ascii, whole: T.whole, under: T.under, index: T.index, rows: T.rows, none: NO, yet: YET };
 
     /// The shortest text the kernel is worth its setting up for: the last chunk goes by the table anyway.
     pub(super) const WORTH: usize = 192;
@@ -302,8 +307,7 @@ mod wide {
             // other's, and a chunk reads none of them from memory.
             let pair = |j: usize| (&T.pairs[192 * j..][..128], &T.pairs[192 * j + 128..][..64], T.pair_bits[j], T.pair_bits[4 + j]);
             let shifted: [u8; 64] = core::array::from_fn(|j| (j as u8).saturating_sub(1));
-            let mut rows = [(0xFFu8, 0u8, false, at(0)); 4];
-            let mut leads = [(0xFFu8, at(YET)); 2];
+            let mut kinds = Kinds::new(&KINDS);
             // The rows of the block: the kinds of what is left, and the state each leaves. The byte before the
             // first is of the block before.
             let (mut ks, mut sts) = ([0u8; PAD + 64 * BLOCK + 64], [0u8; PAD + 64 * BLOCK + 64]);
@@ -323,65 +327,27 @@ mod wide {
             while first < chunks {
                 let many_chunks = BLOCK.min(chunks - first);
                 // The kinds.
-                let (ascii_lo, ascii_hi) = (load(&T.ascii[..64]), load(&T.ascii[64..]));
-                let whole = _mm512_broadcast_i32x4(_mm_loadu_si128(T.whole.as_ptr() as *const _));
-                for c in 0..many_chunks {
-                    let base = 64 * (first + c);
-                    if base + 66 > s.len() { kept_why[c] = 3; continue; }
-                    kept_why[c] = 0;
-                    let v = load(&s[base..]);
-                    let mut kinds = _mm512_permutex2var_epi8(ascii_lo, v, ascii_hi);
-                    let high = _mm512_movepi8_mask(v) as u64;
-                    if high == 0 { kept_kinds[c] = kinds; kept_starts[c] = !0; continue; }
-                    let (v1, v2) = (load(&s[base + 1..]), load(&s[base + 2..]));
-                    let lead = _mm512_cmpge_epu8_mask(v, at(0xC0));
-                    kept_starts[c] = !high | lead;
-                    kinds = _mm512_mask_mov_epi8(kinds, high, at(NO));
-                    kinds = _mm512_mask_mov_epi8(kinds, lead, at(YET));
-                    let three = lead & _mm512_cmplt_epu8_mask(v, at(0xF0)) & _mm512_cmpge_epu8_mask(v, at(0xE0));
-                    kinds = _mm512_mask_mov_epi8(kinds, three, _mm512_shuffle_epi8(whole, _mm512_and_si512(v, at(15))));
-                    let mut left = _mm512_cmpeq_epi8_mask(kinds, at(YET));
-                    if left != 0 && leads[0].0 != 0xFF {
-                        for &(x, under) in &leads { kinds = _mm512_mask_mov_epi8(kinds, _mm512_cmpeq_epi8_mask(v, at(x)), _mm512_permutexvar_epi8(v1, under)); }
-                        left = _mm512_cmpeq_epi8_mask(kinds, at(YET));
+            for c in 0..many_chunks {
+                let base = 64 * (first + c);
+                if base + 66 > s.len() { kept_why[c] = 3; continue; }
+                kept_why[c] = 0;
+                let mut chunk = kinds.chunk(s, first + c);
+                kept_starts[c] = !chunk.high | chunk.lead;
+                if chunk.left != 0 {
+                    let mut one = [0u8; 64];
+                    _mm512_storeu_si512(one.as_mut_ptr() as *mut _, chunk.kinds);
+                    let mut left = chunk.left;
+                    while left != 0 {
+                        let j = left.trailing_zeros() as usize;
+                        left &= left - 1;
+                        one[j] = KINDS.kind_at(s, base + j);
+                        kinds.keep(&mut chunk, s, base + j);
                     }
-                    let hit = |r: &(u8, u8, bool, __m512i)| _mm512_cmpeq_epi8_mask(v, at(r.0)) & if r.2 { !0 } else { _mm512_cmpeq_epi8_mask(v1, at(r.1)) };
-                    if left != 0 {
-                        for r in &rows { kinds = _mm512_mask_mov_epi8(kinds, hit(r), _mm512_permutexvar_epi8(if r.2 { v1 } else { v2 }, r.3)); }
-                        left = _mm512_cmpeq_epi8_mask(kinds, at(YET));
-                    }
-                    if left != 0 {
-                        let mut hits = [0u32; 4];
-                        for (r, n) in rows.iter().zip(&mut hits) { *n = hit(r).count_ones(); }
-                        let lead_hits = [_mm512_cmpeq_epi8_mask(v, at(leads[0].0)).count_ones(), _mm512_cmpeq_epi8_mask(v, at(leads[1].0)).count_ones()];
-                        let mut one = [0u8; 64];
-                        _mm512_storeu_si512(one.as_mut_ptr() as *mut _, kinds);
-                        let (mut new, mut new_lead) = (0, false);
-                        while left != 0 {
-                            let j = left.trailing_zeros() as usize;
-                            left &= left - 1;
-                            one[j] = kind_at(T.merged, s, base + j).0;
-                            let (x, y) = (s[base + j], s[base + j + 1]);
-                            if x & 0xF0 == 0xE0 && T.under[(x as usize & 15) << 6 | y as usize & 63] != YET {
-                                if !new_lead && leads.iter().all(|l| l.0 != x) {
-                                    leads[(lead_hits[1] < lead_hits[0]) as usize] = (x, load(&T.under[(x as usize & 15) << 6..][..64]));
-                                    new_lead = true;
-                                }
-                                continue;
-                            }
-                            if new == 2 || x >= 0xF0 { continue; }
-                            let (block, next, two) = if x < 0xE0 { (x as usize & 0x1F, 0, true) } else { ((x as usize & 0x0F) << 6 | y as usize & 0x3F, y, false) };
-                            if rows.iter().any(|r| r.0 == x && (two || r.1 == y)) { continue; }
-                            let k = (0..4).min_by_key(|&k| hits[k]).unwrap();
-                            hits[k] = u32::MAX;
-                            rows[k] = (x, next, two, load(&T.merged[T.row(block)..][..64]));
-                            new += 1;
-                        }
-                        kinds = load(&one);
-                    }
-                    kept_kinds[c] = kinds;
+                    chunk.kinds = load(&one);
                 }
-                // What the rules pass over is taken out, and what is left goes to the end of the row. A chunk that
+                kept_kinds[c] = chunk.kinds;
+            }
+            // What the rules pass over is taken out, and what is left goes to the end of the row. A chunk that
                 // is to go one by one leaves one place in the row, for the state it will have left.
                 let mut end = PAD;
                 let (flags, alone) = (load(T.kflags), load(T.alone));
@@ -413,7 +379,7 @@ mod wide {
                             if q == 0 { return 1; }
                             q -= 1;
                             while s[q] & 0xC0 == 0x80 { q -= 1; }
-                            (T.flags[kind_at(T.rows, s, q).0 as usize] & HARD != 0) as u64
+                            (T.flags[kind_at(s, q).0 as usize] & HARD != 0) as u64
                         });
                         let lone = mark & (firm << 1 | before);
                         gone |= mark & !lone;
@@ -497,14 +463,14 @@ mod wide {
                             while q > 0 {
                                 q -= 1;
                                 while s[q] & 0xC0 == 0x80 { q -= 1; }
-                                let k = kind_at(T.rows, s, q).0;
+                                let k = kind_at(s, q).0;
                                 if T.flags[k as usize] & MARK != 0 { continue; }
                                 if k == T.h3 { state = T.reset[T.h3 as usize]; }
                                 break;
                             }
                         }
                         while p < (base + 64).min(s.len()) {
-                            let (k, len) = kind_at(T.rows, s, p);
+                            let (k, len) = kind_at(s, p);
                             let e = T.trans(state as usize, k as usize);
                             let mut yes = e >> 8 & 1;
                             if e & 0x200 != 0 { yes = ask_after(s, p + len, e >> 10, k as usize) as usize; }

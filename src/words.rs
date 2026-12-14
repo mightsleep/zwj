@@ -642,6 +642,7 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) {
 #[cfg(target_arch = "x86_64")]
 mod wide {
     use super::*;
+    use crate::kinds::{Kinds, Table};
     use core::arch::x86_64::*;
 
     const NONE_W: u8 = 22;
@@ -679,18 +680,14 @@ mod wide {
         while i < t.len() { t[i] = if WORDS[2 * BLOCKS + i] == WSEG { WSEG_W } else { WORDS[2 * BLOCKS + i] }; i += 1; }
         t
     };
-    static UNDER_W: [[u8; 64]; 16] = under(PENDING_W);
-    const WHOLE_W: [u8; 16] = whole(PENDING_W);
-
-    /// The class of the code point past ASCII that starts at byte `p`.
-    #[inline(always)]
-    fn class_w(b: &[u8], p: usize) -> u8 {
-        let k = class_at(b, p);
-        if k == WSEG { WSEG_W } else { k }
-    }
-
-    #[derive(Clone, Copy)]
-    struct Row { lead: u8, next: u8, two: bool, classes: __m512i }
+    static UNDER_W: [u8; 1024] = {
+        let (under, mut t, mut i) = (under(PENDING_W), [0; 1024], 0);
+        while i < 1024 { t[i] = under[i >> 6][i & 63]; i += 1; }
+        t
+    };
+    static WHOLE_W: [u8; 16] = whole(PENDING_W);
+    /// The classes as the kernel of the kinds reads them: a space of three bytes is a class of its own.
+    static KINDS: Table = Table { ascii: &ASCII, whole: &WHOLE_W, under: &UNDER_W, index: WORDS.split_at(2 * BLOCKS).0, rows: &ROWS, none: NONE_W, yet: PENDING_W };
 
     /// Whether the machine has what this is written for.
     pub(super) fn fits() -> bool {
@@ -707,10 +704,6 @@ mod wide {
         // SAFETY: every load below is of 64 bytes that are there.
         let load = |a: &[u8]| { assert!(a.len() >= 64); unsafe { _mm512_loadu_si512(a.as_ptr().cast()) } };
         let at = |c: u8| _mm512_set1_epi8(c as i8);
-        let (low, high) = (load(&ASCII[..64]), load(&ASCII[64..]));
-        // SAFETY: the table is sixteen bytes. It is not written out on the stack to be read whole: a read
-        // of 64 bytes waits for the writes of 16 it is made of.
-        let whole = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(WHOLE_W.as_ptr().cast())) };
         let (tx, ty, tz, tw) = (load(&X), load(&Y), load(&Z), load(&W));
         // The eight bytes of a lane turned over, as the instruction reads its matrix from the top; and the
         // byte that takes bit `i` of each as its own, for byte `i`.
@@ -722,63 +715,28 @@ mod wide {
         let back = _mm512_sub_epi64(_mm512_set1_epi64(64), shifts);
         let one = _mm512_set1_epi64(1);
 
-        let mut rows = [Row { lead: 0xFF, next: 0, two: false, classes: _mm512_setzero_si512() }; 4];
-        let mut leads = [(0xFFu8, _mm512_setzero_si512()); 2];
+        let mut kinds = Kinds::new(&KINDS);
         let (mut k1, mut k2, mut was) = (_mm512_setzero_si512(), _mm256_setzero_si256(), _mm512_setzero_si512());
         let (mut knl, mut first, mut flag) = (Run::default(), 1u64, false);
         for i in 0..bits.len() {
-            let (mut hits, mut lead_hits) = ([0u32; 4], [0u32; 2]);
-            let mut left = 0u64;
-            // The end of the text is read as the rest of it is, but for the bytes that are not there: a read
-            // under a mask asks nothing of them.
-            let whole_chunk = 64 * i + 66 <= bytes.len();
-            let there = |d: usize| match bytes.len().saturating_sub(64 * i + d) { 0 => 0, n if n >= 64 => !0u64, n => !0u64 >> (64 - n) };
-            // SAFETY: a byte whose bit is not in the mask is not read, and those whose bit is are of the text.
-            let part = |d: usize| unsafe { _mm512_maskz_loadu_epi8(there(d), bytes.as_ptr().wrapping_add(64 * i + d).cast()) };
-            let c = {
-                let (v, v1, v2) = if whole_chunk { (load(&bytes[64 * i..]), load(&bytes[64 * i + 1..]), load(&bytes[64 * i + 2..])) } else { core::hint::cold_path(); (part(0), part(1), part(2)) };
-                let lead = _mm512_cmpge_epu8_mask(v, at(0xC0));
-                let mut c = _mm512_permutex2var_epi8(low, v, high);
-                c = _mm512_mask_mov_epi8(c, _mm512_movepi8_mask(v) as __mmask64, at(NONE_W));
-                c = _mm512_mask_mov_epi8(c, lead, at(PENDING_W));
-                let three = _mm512_cmpeq_epi8_mask(_mm512_and_si512(v, at(0xF0)), at(0xE0));
-                c = _mm512_mask_shuffle_epi8(c, three, whole, _mm512_and_si512(v, at(0x0F)));
-                // The rows are asked only where a code point has no class yet: not of ASCII, nor of ideographs.
-                if leads[0].0 != 0xFF && _mm512_mask_cmpeq_epi8_mask(three, c, at(PENDING_W)) != 0 {
-                    for (&(x, under), n) in leads.iter().zip(&mut lead_hits) {
-                        let hit = _mm512_cmpeq_epi8_mask(v, at(x));
-                        c = _mm512_mask_permutexvar_epi8(c, hit, v1, under);
-                        *n = hit.count_ones();
-                    }
-                }
-                if _mm512_cmpeq_epi8_mask(c, at(PENDING_W)) != 0 {
-                    for (r, n) in rows.iter().zip(&mut hits) {
-                        let two: __mmask64 = if r.two { !0 } else { 0 };
-                        let hit = _mm512_cmpeq_epi8_mask(v, at(r.lead)) & (_mm512_cmpeq_epi8_mask(v1, at(r.next)) | two);
-                        c = _mm512_mask_permutexvar_epi8(c, hit, _mm512_mask_blend_epi8(two, v2, v1), r.classes);
-                        *n = hit.count_ones();
-                    }
-                    left = _mm512_cmpeq_epi8_mask(c, at(PENDING_W));
-                }
-                c
-            };
+            let mut chunk = kinds.chunk(bytes, i);
+            let (c, mut left) = (chunk.kinds, chunk.left);
             // What the lanes wait for, asked of the classes by compares: it is ready before the lanes are.
             const { assert!(CR == 1 && LF == 2 && NEWLINE == 3 && EXTEND == 4 && ZWJ == 5 && FORMAT == 6) };
             // Past the end nothing starts: the bytes that are not there are passed over, whatever class a
             // zero has.
-            let later = _mm512_cmpeq_epi8_mask(c, at(NONE_W)) | if whole_chunk { 0 } else { !there(0) };
+            let later = _mm512_cmpeq_epi8_mask(c, at(NONE_W)) | !chunk.there;
             let mut nl = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(c, at(CR)), at(3));
             let mut over = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(c, at(EXTEND)), at(3));
             let c = _mm512_permutexvar_epi8(rev, c);
             let (mut x, mut y, mut z, mut w) = (planes(c, tx), planes(c, ty), planes(c, tz), planes(c, tw));
             // What no row kept has: one by one, a bit into every lane that says something of its class.
-            let (mut new, mut new_lead) = (0, false);
             while left != 0 {
                 let p = 64 * i + left.trailing_zeros() as usize;
                 let low = left & left.wrapping_neg();
                 let bit = _mm512_set1_epi64(low as i64);
                 left &= left - 1;
-                let k = class_w(bytes, p) as usize;
+                let k = KINDS.kind_at(bytes, p) as usize;
                 if matches!(k as u8, CR | LF | NEWLINE) { nl |= low; }
                 if matches!(k as u8, EXTEND | ZWJ | FORMAT) { over |= low; }
                 x = _mm512_mask_or_epi64(x, X[k], x, bit);
@@ -786,24 +744,7 @@ mod wide {
                 z = _mm512_mask_or_epi64(z, Z[k], z, bit);
                 w = _mm512_mask_or_epi64(w, W[k], w, bit);
                 // A row is kept for the chunks to come, and the last has none.
-                if !whole_chunk { continue; }
-                let (lead, next) = (bytes[p], bytes[p + 1]);
-                // A code point whose 64 are of one class is its lead's to say, whatever its last byte.
-                if lead & 0xF0 == 0xE0 && UNDER_W[lead as usize & 15][next as usize & 63] != PENDING_W {
-                    if !new_lead && leads.iter().all(|l| l.0 != lead) {
-                        leads[(lead_hits[1] < lead_hits[0]) as usize] = (lead, load(&UNDER_W[lead as usize & 15]));
-                        new_lead = true;
-                    }
-                    continue;
-                }
-                if new == 2 || lead >= 0xF0 { continue; }
-                let (block, next, two) = if lead < 0xE0 { (lead as usize & 0x1F, 0, true) } else { ((lead as usize & 0x0F) << 6 | next as usize & 0x3F, next, false) };
-                if rows.iter().any(|r| r.lead == lead && (two || r.next == next)) { continue; }
-                let row = WORDS[2 * block] as usize | (WORDS[2 * block + 1] as usize) << 8;
-                let k = (0..4).min_by_key(|&k| hits[k]).unwrap();
-                hits[k] = u32::MAX;
-                rows[k] = Row { lead, next, two, classes: load(&ROWS[64 * row..]) };
-                new += 1;
+                if chunk.whole { kinds.keep(&mut chunk, bytes, p); }
             }
 
             let mut zs = [0u64; 8];

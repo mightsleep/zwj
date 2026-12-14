@@ -305,6 +305,12 @@ fn plain(syms: &[Sym]) -> (Plain, Vec<String>) {
         flags[l] = is(x.c, &[CM, ZWJ]) as u8 | (is(x.c, &[BK, CR, LF, NL, SP, ZW]) as u8) << 1;
         alone[l] = letters.binary_search(&Sym { c: AL, ea: x.ea, q: 0, dot: false, xp: false }).unwrap() as u8;
     }
+    // The two kinds of Hangul syllable are one in the rows, so that the rows of Hangul are one row: which
+    // of the two a syllable is, its number says, and whoever has to know asks that.
+    let of = |n: &str| letters.iter().position(|&x| name(x) == n).unwrap() as u8;
+    let (h2, h3) = (of("H2+ea"), of("H3+ea"));
+    for (c, &k) in kind.iter().enumerate() { assert!((k != h2 && k != h3) || ((0xAC00..0xD7A4).contains(&c) && (k == h2) == ((c - 0xAC00) % 28 == 0))); }
+    let kind: Vec<u8> = kind.iter().map(|&k| if k == h3 { h2 } else { k }).collect();
     let mut rows_of: HashMap<&[u8], u16> = HashMap::new();
     let (mut block, mut rows) = (Vec::new(), Vec::new());
     for b in kind.chunks(64) { let n = rows_of.len() as u16; let r = *rows_of.entry(b).or_insert_with(|| { rows.extend_from_slice(b); n }); block.push(r); }
@@ -375,7 +381,7 @@ pub fn table_bytes(syms: &[Sym]) -> (Vec<u8>, String) {
     let next = |s: usize, k: usize| (t.trans[s << 6 | k] & 0xFF) as u8;
     let mut told = String::new();
     // The rows, the leads and the pairs of bytes whose code points are of one kind, the syllables as one.
-    let rows: Vec<u8> = t.rows.iter().map(|&k| if k == h3 { h2 } else { k }).collect();
+    let rows = &t.rows;
     let row = |block: usize| &rows[t.index[block] as usize * 64..][..64];
     let mut under = vec![[YET; 64]; 16];
     for block in 0..1024 { let r = row(block); if r.iter().all(|&k| k == r[0]) { under[block >> 6][block & 63] = r[0]; } }
@@ -497,7 +503,6 @@ pub fn table_bytes(syms: &[Sym]) -> (Vec<u8>, String) {
     out.extend_from_slice(&[t.start, number, h2, h3, zwj, pairs.len() as u8, 0, 0]);
     for &x in &t.index { out.extend_from_slice(&x.to_le_bytes()); }
     out.extend_from_slice(&t.rows);
-    out.extend_from_slice(&rows);
     out.extend(t.trans.iter().map(|&e| e as u8));
     out.extend(t.trans.iter().map(|&e| (e >> 8) as u8));
     // What follows says: a bit by the two code points after, 64 words of 64 bits an asking.

@@ -521,21 +521,22 @@ breaks as `zwj` does.
 
 | text | zwj | zwj without AVX-512 | unicode-linebreak | ICU4X |
 |---|---|---|---|---|
-| English | 5.86 | 0.60 | 0.46 | 0.14 |
-| Russian | 3.97 | 0.65 | 0.58 | 0.20 |
-| Arabic | 4.18 | 0.66 | 0.56 | 0.18 |
-| Hindi | 3.95 | 0.73 | 0.72 | 0.24 |
-| Tamil | 3.97 | 0.73 | 0.69 | 0.23 |
-| Thai | 4.53 | 0.71 | 0.66 | 0.19 |
-| Chinese | 4.59 | 0.71 | 0.62 | 0.17 |
-| Japanese | 3.47 | 0.80 | 0.82 | 0.19 |
-| Korean | 4.56 | 0.77 | 0.75 | 0.19 |
-| Emoji test file | 1.11 | 0.60 | 0.48 | 0.15 |
+| English | 6.27 | 0.60 | 0.46 | 0.14 |
+| Russian | 4.22 | 0.65 | 0.58 | 0.20 |
+| Arabic | 4.29 | 0.64 | 0.55 | 0.18 |
+| Hindi | 3.98 | 0.75 | 0.73 | 0.24 |
+| Tamil | 3.95 | 0.76 | 0.69 | 0.23 |
+| Thai | 4.47 | 0.76 | 0.66 | 0.19 |
+| Chinese | 4.70 | 0.72 | 0.62 | 0.17 |
+| Japanese | 3.43 | 0.86 | 0.82 | 0.19 |
+| Korean | 4.72 | 0.78 | 0.75 | 0.19 |
+| Emoji test file | 1.10 | 0.60 | 0.48 | 0.15 |
 
 The emoji test file is flags and joiners, the kinds that go by the
-table. Japanese is held back by telling the kinds, which is more than
-half of its time: kana and ideographs change row at every other code
-point.
+table. The kinds are told by the kernel the words tell their classes
+by, each with a table of its own. Japanese is held back there, which is
+more than half of its time: it wants more rows than the four that are
+kept, and a row is swapped in every fifth chunk.
 
 ## Running it
 
@@ -811,8 +812,7 @@ lanes of 64 bytes by NEON, so that the run of ASCII need not be
 written here by hand. Sentence
 breaks are the same kind of machine as the words and are not planned
 yet. Of the wraps: a kernel for a machine without AVX-512, where the
-table goes a code point a step; the kinds told by the classifier the
-words have, of which the kernel has a copy of its own; and a text
-shorter than three chunks, which goes by the table too. Of the words: a count that makes no bitmaps, the tokens
+table goes a code point a step; and a text shorter than three chunks,
+which goes by the table too. Of the words: a count that makes no bitmaps, the tokens
 from the last to the first, a bit for the pictographs, and the end of a
 text without AVX-512, which is still read a byte at a time.

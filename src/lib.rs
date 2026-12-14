@@ -49,6 +49,8 @@ pub mod ucd;
 
 mod chars;
 mod clusters;
+#[cfg(target_arch = "x86_64")]
+mod kinds;
 mod lines;
 mod pieces;
 pub mod utf8;
