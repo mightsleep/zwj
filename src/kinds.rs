@@ -137,7 +137,6 @@ impl Kinds {
         let mut rem = _mm512_cmpeq_epi8_mask(c, yet);
         if rem != 0 {
             for (r, n) in self.rows.iter().zip(&mut hits) {
-                if r.lead == 0xFF { continue; }
                 // Continuation bytes (`10xxxxxx`) always have bit 6 clear, so `(prev << 6 & 0x40) | cur`
                 // forms a 7-bit index (0..127) across the pair of adjacent 64-entry rows.
                 let (hit, idx) = if r.two {
