@@ -221,13 +221,18 @@ fn pass_swar<const COUNT: bool>(bytes: &[u8]) -> (bool, [u64; 2]) {
 
 /// Dispatch the non-AVX-512 path: SIMD via `hakmem::isa::Kernel` where available, pure SWAR otherwise.
 fn pass_portable<const COUNT: bool>(bytes: &[u8]) -> (bool, [u64; 2]) {
+    pass_at::<COUNT>(hakmem::isa::detect(), bytes)
+}
+
+/// The same at a level the caller names: the words of 64 bits where the level is the one with no vectors.
+fn pass_at<const COUNT: bool>(level: Level, bytes: &[u8]) -> (bool, [u64; 2]) {
     struct Check<'a, const COUNT: bool>(&'a [u8]);
     impl<const COUNT: bool> Kernel for Check<'_, COUNT> {
         type Output = (bool, [u64; 2]);
         #[inline(always)]
         fn run<I: Isa>(self, cpu: I) -> (bool, [u64; 2]) { pass_lanes::<I, COUNT>(cpu, self.0) }
     }
-    match hakmem::isa::detect() {
+    match level {
         Level::Portable(_) => pass_swar::<COUNT>(bytes),
         level => level.call(Check::<COUNT>(bytes)),
     }
@@ -265,6 +270,21 @@ pub fn lengths(bytes: &[u8]) -> Option<Lengths> {
     let (ok, n) = if wide() { unsafe { pass::<true>(bytes) } } else { pass_portable::<true>(bytes) };
     #[cfg(not(target_arch = "x86_64"))]
     let (ok, n) = pass_portable::<true>(bytes);
+    let chars = bytes.len() - n[0] as usize;
+    ok.then_some(Lengths { chars, utf16: chars + n[1] as usize })
+}
+
+/// [`valid`] at a level of the byte lanes, for the tests and the benchmarks: a machine goes by one level
+/// only, and this is how the others it has are reached.
+#[doc(hidden)]
+pub fn valid_lanes(level: Level, bytes: &[u8]) -> bool {
+    pass_at::<false>(level, bytes).0
+}
+
+/// [`lengths`] at a level of the byte lanes, as [`valid_lanes`] is of [`valid`].
+#[doc(hidden)]
+pub fn lengths_lanes(level: Level, bytes: &[u8]) -> Option<Lengths> {
+    let (ok, n) = pass_at::<true>(level, bytes);
     let chars = bytes.len() - n[0] as usize;
     ok.then_some(Lengths { chars, utf16: chars + n[1] as usize })
 }

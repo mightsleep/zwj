@@ -100,13 +100,18 @@ fn fill(text: &str, bits: &mut [u64], like: &mut [u64]) {
 /// The bitmaps over the byte lanes of `hakmem`: a kernel as a type so the body is inlined with the
 /// features of the level, not left a call outside them.
 fn fill_portable(text: &str, bits: &mut [u64], like: &mut [u64]) {
+    fill_lanes(hakmem::isa::detect(), text, bits, like);
+}
+
+/// The same at a level the caller names.
+fn fill_lanes(level: hakmem::isa::Level, text: &str, bits: &mut [u64], like: &mut [u64]) {
     struct Starts<'a>(&'a [u8], &'a mut [u64], &'a mut [u64]);
     impl Kernel for Starts<'_> {
         type Output = ();
         #[inline(always)]
         fn run<I: Isa>(self, cpu: I) { starts(cpu, self.0, self.1, self.2) }
     }
-    hakmem::isa::detect().call(Starts(text.as_bytes(), bits, like));
+    level.call(Starts(text.as_bytes(), bits, like));
 }
 
 /// The room the words of a text were in, for the words of the next: [`words`] asks the allocator for two
@@ -155,6 +160,15 @@ impl Room {
 pub fn words_portable(text: &str) -> Words<'_> {
     let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
     fill_portable(text, &mut bits, &mut like);
+    Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
+}
+
+/// [`words`] by the kernel over byte lanes at a level, for the tests and the benchmarks: a machine goes by
+/// one level only, and this is how the others it has are reached.
+#[doc(hidden)]
+pub fn words_lanes(level: hakmem::isa::Level, text: &str) -> Words<'_> {
+    let (mut bits, mut like) = (vec![0u64; text.len().div_ceil(64)], vec![0u64; text.len().div_ceil(64)]);
+    fill_lanes(level, text, &mut bits, &mut like);
     Words { pieces: Pieces::from_bits(text, bits), like: Like::Many(like) }
 }
 

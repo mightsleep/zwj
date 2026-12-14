@@ -104,7 +104,9 @@ fn the_test_file_of_the_ucd() {
         }
         assert_eq!(m.starts(&text), want, "the machine: {l}");
         assert_eq!(zwj::words(&text).offsets().collect::<Vec<_>>(), want, "{l}");
-        assert_eq!(zwj::words_portable(&text).offsets().collect::<Vec<_>>(), want, "{l}");
+        for level in hakmem::isa::available() {
+            assert_eq!(zwj::words_lanes(level, &text).offsets().collect::<Vec<_>>(), want, "the lanes of {level:?}: {l}");
+        }
         lines += 1;
     }
     assert!(lines > 1000);
@@ -130,9 +132,11 @@ fn texts_by_chance_have_the_words_of_the_machine() {
         let len = if round % 3 == 0 { next(8) } else { next(200) };
         let text: String = (0..len).map(|_| few[next(few.len())]).collect();
         assert_eq!(zwj::words(&text).offsets().collect::<Vec<_>>(), m.starts(&text), "{text:?}");
-        assert_eq!(zwj::words_portable(&text).offsets().collect::<Vec<_>>(), m.starts(&text), "{text:?}");
+        for level in hakmem::isa::available() {
+            assert_eq!(zwj::words_lanes(level, &text).offsets().collect::<Vec<_>>(), m.starts(&text), "the lanes of {level:?}: {text:?}");
+            assert_eq!(zwj::words_lanes(level, &text).tokens().collect::<Vec<_>>(), m.tokens(&text), "the lanes of {level:?}: {text:?}");
+        }
         assert_eq!(zwj::words(&text).tokens().collect::<Vec<_>>(), m.tokens(&text), "{text:?}");
-        assert_eq!(zwj::words_portable(&text).tokens().collect::<Vec<_>>(), m.tokens(&text), "{text:?}");
     }
 }
 
@@ -143,7 +147,7 @@ fn the_corpus_has_the_words_of_the_machine() {
         let text = std::fs::read_to_string(&f).unwrap();
         let text = &text[..text.floor_char_boundary(200_000)];
         let want = m.starts(text);
-        for got in [zwj::words(text), zwj::words_portable(text)] {
+        for got in std::iter::once(zwj::words(text)).chain(hakmem::isa::available().map(|level| zwj::words_lanes(level, text))) {
             assert!(got.tokens().eq(m.tokens(text)), "{}: the pieces that are words", f.display());
             let got = got.offsets().collect::<Vec<_>>();
             if let Some(k) = (0..got.len().max(want.len())).find(|&k| got.get(k) != want.get(k)) {

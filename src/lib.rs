@@ -63,7 +63,7 @@ pub use lines::{Lines, lines};
 pub use pieces::{Indices, Iter, Pieces};
 pub use words::{Room, TokenRanges, Tokens, Words, words, words_in};
 #[doc(hidden)]
-pub use words::words_portable;
+pub use words::{words_lanes, words_portable};
 pub use wraps::{Wraps, wraps};
 #[doc(hidden)]
 pub use wraps::{wraps_lanes, wraps_portable};
