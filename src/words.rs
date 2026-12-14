@@ -690,6 +690,18 @@ fn after(x: u64, pass: u64, k: &mut Run) -> u64 {
     (t | s) & !pass
 }
 
+/// Reverse Hyperbola Quintessence: for every set bit in `between`, finds the nearest earlier byte
+/// not in `pass` (the sign between two letters/digits). Returns `(in_chunk, crosses_back)`, where
+/// `in_chunk` marks the signs inside this 64-byte chunk and `crosses_back` is true iff the lowest
+/// bit of `between` reaches past byte 0 into the previous chunk.
+#[inline(always)]
+fn prev_before(between: u64, pass: u64) -> (u64, bool) {
+    let (rb, rp) = (between.reverse_bits(), pass.reverse_bits());
+    let rt = rb << 1;
+    let (rs, rc) = rp.overflowing_add(rt & rp);
+    (((rt | rs) & !rp).reverse_bits(), rc || (between & 1 != 0))
+}
+
 /// What a chunk hands the next: a run for every addition, the masks of the tied pairs for their last three
 /// bytes, and whether the last code point that counts is the first of a pair of regional indicators.
 #[derive(Default)]
@@ -851,21 +863,28 @@ fn starts<I: Isa>(cpu: I, bytes: &[u8], bits: &mut [u64], like: &mut [u64]) -> u
         total += mask.count_ones() as usize;
         // A piece is a word by what it starts with.
         like[i] = mask & (plain | katakana | joiner | other_letter);
-        // The boundary before the sign between two of a kind: the sign is the last before here that counts.
-        let mut b = between;
-        while b != 0 {
-            let mut q = 64 * i + b.trailing_zeros() as usize;
-            loop {
-                q -= 1;
-                while bytes[q] & 0xC0 == 0x80 { q -= 1; }
-                if !matches!(class_at(bytes, q), EXTEND | ZWJ | FORMAT) { break; }
+        // The boundary before the sign between two of a kind: reverse HQ jumps back over `pass` for
+        // every sign in this chunk at once; only a sign in the previous chunk walks back across `64 * i`.
+        if between != 0 {
+            let (prev, cross) = prev_before(between, pass);
+            let cleared = mask & prev;
+            if cleared != 0 {
+                bits[i] = mask & !cleared;
+                total -= cleared.count_ones() as usize;
             }
-            let bit = 1u64 << (q % 64);
-            if bits[q / 64] & bit != 0 {
-                bits[q / 64] &= !bit;
-                total -= 1;
+            if cross {
+                let mut q = 64 * i;
+                loop {
+                    q -= 1;
+                    while bytes[q] & 0xC0 == 0x80 { q -= 1; }
+                    if !matches!(class_at(bytes, q), EXTEND | ZWJ | FORMAT) { break; }
+                }
+                let bit = 1u64 << (q % 64);
+                if bits[q / 64] & bit != 0 {
+                    bits[q / 64] &= !bit;
+                    total -= 1;
+                }
             }
-            b &= b - 1;
         }
     }
     total
@@ -1034,11 +1053,17 @@ mod wide {
             // SAFETY: eight words to eight words.
             unsafe { _mm512_storeu_si512(ws.as_mut_ptr().cast(), w) };
             like[i] = mask & ws[7];
-            // The boundary before the sign between two of a kind: the sign is the last before here that counts.
+            // The boundary before the sign between two of a kind: reverse HQ jumps back over `pass` for
+            // every sign in this chunk at once; only a sign in the previous chunk walks back across `64 * i`.
             if between != 0 {
-                let mut m = between;
-                while m != 0 {
-                    let mut q = 64 * i + m.trailing_zeros() as usize;
+                let (prev, cross) = prev_before(between, pass);
+                let cleared = mask & prev;
+                if cleared != 0 {
+                    bits[i] = mask & !cleared;
+                    total -= cleared.count_ones() as usize;
+                }
+                if cross {
+                    let mut q = 64 * i;
                     loop {
                         q -= 1;
                         while bytes[q] & 0xC0 == 0x80 { q -= 1; }
@@ -1049,7 +1074,6 @@ mod wide {
                         bits[q / 64] &= !bit;
                         total -= 1;
                     }
-                    m &= m - 1;
                 }
             }
         }
